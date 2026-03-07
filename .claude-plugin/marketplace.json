@@ -16,7 +16,7 @@
         "name": "Brian Luby"
       },
       "repository": "https://github.com/brianluby/rusty-brain",
-      "license": "Apache-2.0",
+      "license": "MIT",
       "keywords": ["memory", "ai", "memvid", "persistent-memory"]
     }
   ]
