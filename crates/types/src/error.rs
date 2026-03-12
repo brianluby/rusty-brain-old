@@ -68,6 +68,9 @@ pub mod error_codes {
     /// Memory file exceeds the maximum allowed size.
     pub const E_STORAGE_FILE_TOO_LARGE: &str = "E_STORAGE_FILE_TOO_LARGE";
 
+    /// Write operation attempted on a read-only handle.
+    pub const E_STORAGE_READ_ONLY: &str = "E_STORAGE_READ_ONLY";
+
     /// Unknown or unclassified internal error.
     pub const E_UNKNOWN: &str = "E_UNKNOWN";
 }

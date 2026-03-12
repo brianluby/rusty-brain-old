@@ -1,16 +1,73 @@
 //! Cross-process file locking for Mind mutations.
 
 use std::cell::Cell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use types::{RustyBrainError, error_codes};
-
-use std::path::Path;
 
 use super::Mind;
 
 thread_local! {
     static IN_FILE_LOCK: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Derive the lock file path from a memory file path.
+fn lock_path_for(memory_path: &Path) -> PathBuf {
+    let mut lock_os = memory_path.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    PathBuf::from(lock_os)
+}
+
+/// Acquire an exclusive file lock with exponential backoff.
+///
+/// 100ms base, 5 retries, 2x multiplier. Returns the locked file on success.
+fn acquire_exclusive(lock_file: &std::fs::File, lock_path: &Path) -> Result<(), RustyBrainError> {
+    use fs2::FileExt;
+
+    let max_retries: u32 = 5;
+    for attempt in 0..=max_retries {
+        match lock_file.try_lock_exclusive() {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && attempt < max_retries => {
+                let delay = std::time::Duration::from_millis(100) * 2u32.pow(attempt);
+                std::thread::sleep(delay);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                return Err(RustyBrainError::LockTimeout {
+                    code: error_codes::E_LOCK_TIMEOUT,
+                    message: format!(
+                        "failed to acquire lock after {max_retries} retries: {}",
+                        lock_path.display()
+                    ),
+                });
+            }
+            Err(e) => {
+                return Err(RustyBrainError::FileSystem {
+                    code: error_codes::E_FS_IO_ERROR,
+                    message: format!("failed to acquire lock: {}", lock_path.display()),
+                    source: Some(e),
+                });
+            }
+        }
+    }
+
+    unreachable!()
+}
+
+/// Open (or create) the lock file, returning the file handle and path.
+fn open_lock_file(memory_path: &Path) -> Result<(std::fs::File, PathBuf), RustyBrainError> {
+    let lock_path = lock_path_for(memory_path);
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| RustyBrainError::FileSystem {
+            code: error_codes::E_FS_IO_ERROR,
+            message: format!("failed to open lock file: {}", lock_path.display()),
+            source: Some(e),
+        })?;
+    Ok((lock_file, lock_path))
 }
 
 impl Mind {
@@ -23,69 +80,26 @@ impl Mind {
     where
         F: FnOnce() -> Result<T, RustyBrainError>,
     {
-        use fs2::FileExt;
-
-        let mut lock_os = memory_path.as_os_str().to_os_string();
-        lock_os.push(".lock");
-        let lock_path = PathBuf::from(lock_os);
+        let lock_path = lock_path_for(memory_path);
 
         // Ensure parent directory exists for the lock file.
+        // create_dir_all is idempotent — no need for a preceding exists() check.
         if let Some(parent) = lock_path.parent() {
-            if !parent.exists() {
-                std::fs::create_dir_all(parent).map_err(|e| RustyBrainError::FileSystem {
-                    code: error_codes::E_FS_IO_ERROR,
-                    message: format!(
-                        "failed to create parent for lock file: {}",
-                        parent.display()
-                    ),
-                    source: Some(e),
-                })?;
-            }
-        }
-
-        let lock_file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&lock_path)
-            .map_err(|e| RustyBrainError::FileSystem {
+            std::fs::create_dir_all(parent).map_err(|e| RustyBrainError::FileSystem {
                 code: error_codes::E_FS_IO_ERROR,
-                message: format!("failed to open startup lock file: {}", lock_path.display()),
+                message: format!(
+                    "failed to create parent for lock file: {}",
+                    parent.display()
+                ),
                 source: Some(e),
             })?;
-
-        let max_retries: u32 = 5;
-        for attempt in 0..=max_retries {
-            match lock_file.try_lock_exclusive() {
-                Ok(()) => {
-                    let result = f();
-                    drop(lock_file);
-                    return result;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && attempt < max_retries => {
-                    let delay = std::time::Duration::from_millis(100) * 2u32.pow(attempt);
-                    std::thread::sleep(delay);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    return Err(RustyBrainError::LockTimeout {
-                        code: error_codes::E_LOCK_TIMEOUT,
-                        message: format!(
-                            "failed to acquire startup lock after {max_retries} retries: {}",
-                            lock_path.display()
-                        ),
-                    });
-                }
-                Err(e) => {
-                    return Err(RustyBrainError::FileSystem {
-                        code: error_codes::E_FS_IO_ERROR,
-                        message: format!("failed to acquire startup lock: {}", lock_path.display()),
-                        source: Some(e),
-                    });
-                }
-            }
         }
 
-        unreachable!()
+        let (lock_file, lock_path) = open_lock_file(memory_path)?;
+        acquire_exclusive(&lock_file, &lock_path)?;
+        let result = f();
+        drop(lock_file);
+        result
     }
 
     /// Execute a closure while holding an exclusive file lock on the `.mv2` file.
@@ -102,25 +116,11 @@ impl Mind {
     where
         F: FnOnce(&Self) -> Result<T, RustyBrainError>,
     {
-        use fs2::FileExt;
-
         if IN_FILE_LOCK.with(Cell::get) {
             return f(self);
         }
 
-        let mut lock_os = self.memory_path.as_os_str().to_os_string();
-        lock_os.push(".lock");
-        let lock_path = PathBuf::from(lock_os);
-        let lock_file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&lock_path)
-            .map_err(|e| RustyBrainError::FileSystem {
-                code: error_codes::E_FS_IO_ERROR,
-                message: format!("failed to open lock file: {}", lock_path.display()),
-                source: Some(e),
-            })?;
+        let (lock_file, lock_path) = open_lock_file(&self.memory_path)?;
 
         // Set lock file permissions to 0600.
         #[cfg(unix)]
@@ -139,41 +139,12 @@ impl Mind {
             })?;
         }
 
-        // Exponential backoff: 100ms base, 5 retries, 2x multiplier.
-        let max_retries: u32 = 5;
-        for attempt in 0..=max_retries {
-            match lock_file.try_lock_exclusive() {
-                Ok(()) => {
-                    let _reentrant_guard = ReentrantLockGuard::enter();
-                    let result = f(self);
-                    // Dropping the file closes the fd, releasing the flock.
-                    drop(lock_file);
-                    return result;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && attempt < max_retries => {
-                    let delay = std::time::Duration::from_millis(100) * 2u32.pow(attempt);
-                    std::thread::sleep(delay);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    return Err(RustyBrainError::LockTimeout {
-                        code: error_codes::E_LOCK_TIMEOUT,
-                        message: format!(
-                            "failed to acquire lock after {max_retries} retries: {}",
-                            lock_path.display()
-                        ),
-                    });
-                }
-                Err(e) => {
-                    return Err(RustyBrainError::FileSystem {
-                        code: error_codes::E_FS_IO_ERROR,
-                        message: format!("failed to acquire lock: {}", lock_path.display()),
-                        source: Some(e),
-                    });
-                }
-            }
-        }
-
-        unreachable!()
+        acquire_exclusive(&lock_file, &lock_path)?;
+        let _reentrant_guard = ReentrantLockGuard::enter();
+        let result = f(self);
+        // Dropping the file closes the fd, releasing the flock.
+        drop(lock_file);
+        result
     }
 }
 

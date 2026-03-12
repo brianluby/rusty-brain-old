@@ -18,7 +18,7 @@ use super::Mind;
 /// 4. fsync the parent directory
 fn durable_write_sidecar(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let parent = path.parent().unwrap_or(Path::new("."));
-    let temp_path = path.with_extension("stats.tmp");
+    let temp_path = path.with_extension("tmp");
     let mut file = std::fs::File::create(&temp_path)?;
     file.write_all(data)?;
     file.sync_all()?;

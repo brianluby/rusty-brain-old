@@ -90,9 +90,10 @@ impl Mind {
     /// Returns an error if the mind was opened in read-only mode.
     fn require_writable(&self) -> Result<(), types::RustyBrainError> {
         if self.read_only {
-            return Err(types::RustyBrainError::InvalidInput {
-                code: error_codes::E_INPUT_INVALID_FORMAT,
+            return Err(types::RustyBrainError::Storage {
+                code: error_codes::E_STORAGE_READ_ONLY,
                 message: "cannot write: mind opened in read-only mode".to_string(),
+                source: None,
             });
         }
         Ok(())
