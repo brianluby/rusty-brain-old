@@ -10,7 +10,7 @@ fn fresh_install_writes_version_file() {
     let output = handle_smart_install(&input).unwrap();
     assert_eq!(output.continue_execution, Some(true));
 
-    let version_path = dir.path().join(".install-version");
+    let version_path = dir.path().join(".rusty-brain").join(".install-version");
     assert!(version_path.exists(), ".install-version should be created");
     let version = std::fs::read_to_string(&version_path).unwrap();
     assert!(
@@ -23,7 +23,9 @@ fn fresh_install_writes_version_file() {
 fn matching_version_is_noop() {
     let dir = tempfile::tempdir().unwrap();
     let version = env!("CARGO_PKG_VERSION");
-    let version_path = dir.path().join(".install-version");
+    let rusty_brain_dir = dir.path().join(".rusty-brain");
+    std::fs::create_dir_all(&rusty_brain_dir).unwrap();
+    let version_path = rusty_brain_dir.join(".install-version");
     std::fs::write(&version_path, version).unwrap();
     let modified_before = std::fs::metadata(&version_path)
         .unwrap()
@@ -48,7 +50,9 @@ fn matching_version_is_noop() {
 #[test]
 fn mismatched_version_updates_file() {
     let dir = tempfile::tempdir().unwrap();
-    let version_path = dir.path().join(".install-version");
+    let rusty_brain_dir = dir.path().join(".rusty-brain");
+    std::fs::create_dir_all(&rusty_brain_dir).unwrap();
+    let version_path = rusty_brain_dir.join(".install-version");
     std::fs::write(&version_path, "0.0.0-old").unwrap();
 
     let input = common::smart_install_input(dir.path().to_str().unwrap());
