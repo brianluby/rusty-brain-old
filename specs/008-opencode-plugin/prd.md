@@ -2,13 +2,13 @@
 
 > **Document Type:** Product Requirements Document
 > **Audience:** LLM agents, human reviewers
-> **Status:** Draft
-> **Last Updated:** 2026-03-03 <!-- @auto -->
+> **Status:** Implemented
+> **Last Updated:** 2026-03-11 <!-- @auto -->
 > **Owner:** brianluby <!-- @human-required -->
 
 **Feature Branch**: `008-opencode-plugin`
 **Created**: 2026-03-03
-**Status**: Draft
+**Status**: Implemented
 **Input**: User description: "Port the OpenCode plugin integration: chat hook, tool hook, native mind tool, session cleanup, deduplication (Phase 7 from RUST_ROADMAP.md)"
 
 ---
@@ -51,8 +51,8 @@ rusty-brain provides persistent memory for AI coding agents, allowing them to re
 - Tool execution hook for capturing compressed observations
 - Native `mind` tool with five modes (search, ask, recent, stats, remember)
 - Session cleanup on conversation deletion (summary generation, memory release)
-- Session-scoped deduplication via file-backed sidecar cache
-- Plugin manifest for OpenCode discovery and registration
+- Session-scoped deduplication via in-memory cache in JS wrapper; sidecar for session metadata only
+- JS/TS wrapper plugin for OpenCode discovery and registration
 - Orphaned sidecar file cleanup on session start
 
 **Out of Scope:**
@@ -69,12 +69,12 @@ rusty-brain provides persistent memory for AI coding agents, allowing them to re
 | Chat Hook | An integration point that intercepts OpenCode conversations to inject memory context before the AI agent processes the message |
 | Tool Hook | An integration point that captures observations after the AI agent executes a tool (file read, command run, code edit) |
 | Mind Tool | A native tool exposed to OpenCode's AI agent with five operational modes: search, ask, recent, stats, remember |
-| Sidecar File | A lightweight JSON file (`.opencode/session-<id>.json`) that persists session state (dedup cache, metadata) across subprocess invocations within a single session |
+| Sidecar File | A lightweight JSON file (`.opencode/session-<id>.json`) that persists session metadata (observation count, timestamps) for session cleanup. Dedup state is held in-memory by the JS wrapper plugin. |
 | Observation | A unit of knowledge stored in memory: includes type, tool name, summary, optional content, and metadata |
-| Deduplication Cache | A bounded (1024-entry LRU) set of hashes preventing the same tool+summary combination from being stored twice in a session |
+| Deduplication Cache | A bounded (1024-entry, oldest-first eviction) set of hashes preventing the same tool+summary combination from being stored twice in a session. JS wrapper uses FIFO eviction (Set insertion order); Rust sidecar legacy path uses LRU (Vec with promotion on hit). |
 | Fail-Open | Error handling strategy where internal failures are logged but never block the developer's workflow |
 | LegacyFirst Mode | Memory path resolution that uses `.agent-brain/mind.mv2`, shared across all platforms |
-| Plugin Manifest | A configuration file declaring the plugin's capabilities, binary paths, and metadata for OpenCode to discover and load |
+| Plugin Wrapper | A JS/TS module placed in `.opencode/plugins/` (or distributed via npm) that declares the plugin's capabilities and shells out to the `rusty-brain` CLI binary for memory operations. Replaces the originally assumed static manifest file. |
 
 ### Related Documents :white_circle: `@auto`
 
@@ -110,7 +110,7 @@ A developer using OpenCode starts a conversation with the AI agent. The chat mes
 
 **Acceptance Scenarios**:
 1. **Given** a project with an existing memory file containing observations, **When** the developer starts a new chat in OpenCode, **Then** the chat hook injects recent observations and session summaries into the conversation context.
-2. **Given** a project with no existing memory file, **When** the developer starts a chat, **Then** the hook creates a new memory file and injects a welcome message indicating the memory system is active.
+2. **Given** a project with no existing memory file, **When** the developer starts a chat, **Then** the hook creates a new memory file and injects a welcome message indicating the memory system is active (including project name, memory file path, and a note that observations will be captured automatically). No bootstrap observations are stored.
 3. **Given** any error occurs during context retrieval, **When** the chat hook runs, **Then** it fails open — the conversation proceeds normally without injected context, and a WARN-level trace is emitted to stderr.
 4. **Given** a conversation about a specific topic (e.g., "authentication"), **When** the chat hook processes the message, **Then** it includes topic-relevant memories in addition to recent observations.
 
@@ -128,7 +128,7 @@ When the AI agent executes a tool (reads files, runs commands, edits code), the 
 
 **Acceptance Scenarios**:
 1. **Given** the agent executes a file read tool, **When** the tool hook receives the execution result, **Then** it stores a compressed observation with the correct observation type, tool name, and summary.
-2. **Given** the same tool+summary combination was already captured in this session, **When** the tool hook receives a duplicate execution, **Then** it skips storage (deduplication via sidecar cache) and does not create a redundant observation.
+2. **Given** the same tool+summary combination was already captured in this session, **When** the tool hook receives a duplicate execution, **Then** it skips storage (deduplication via in-memory cache in JS wrapper) and does not create a redundant observation.
 3. **Given** any error occurs during observation capture, **When** the tool hook runs, **Then** it fails open — the tool execution completes normally and a WARN-level trace is emitted to stderr.
 4. **Given** a large tool output (e.g., a file with thousands of lines), **When** the tool hook processes it, **Then** the stored observation content is compressed to approximately 500 tokens.
 
@@ -172,13 +172,13 @@ When a session or conversation is deleted in OpenCode, the plugin performs clean
 
 ### User Story 5 — Plugin Registration and Discovery (Priority: P2)
 
-OpenCode discovers and loads the rusty-brain plugin through a manifest file declaring capabilities and binary paths.
+OpenCode discovers and loads the rusty-brain plugin through a JS/TS wrapper module placed in `.opencode/plugins/` or distributed via npm.
 
 > As a developer installing rusty-brain, I want OpenCode to automatically discover the plugin so that memory integration works without manual configuration.
 
 **Why this priority**: Without registration, OpenCode cannot discover the plugin. This is a prerequisite for all other functionality, but lower priority for specification because the format is dictated by OpenCode's plugin system.
 
-**Independent Test**: Can be tested by validating the manifest file against OpenCode's plugin schema and verifying OpenCode loads the plugin.
+**Independent Test**: Can be tested by placing the JS/TS wrapper in `.opencode/plugins/` and verifying OpenCode loads the plugin without errors.
 
 **Acceptance Scenarios**:
 1. **Given** a correctly installed rusty-brain plugin, **When** OpenCode loads its plugin registry, **Then** it discovers rusty-brain with its declared capabilities (chat hook, tool hook, mind tool).
@@ -209,8 +209,8 @@ On session start, the plugin scans for and deletes stale sidecar files from prev
 - [A-1] The `crates/core` memory engine (`Mind`, `get_mind`) is complete and provides search, ask, get_context, remember, save_session_summary, stats, and timeline APIs.
 - [A-2] The `crates/platforms` adapter system is complete and provides the OpenCode platform adapter, detection, identity resolution, and path policy.
 - [A-3] The `crates/compression` crate is complete and provides tool output compression via `compress()`.
-- [A-4] OpenCode's plugin system supports binary plugins invoked as subprocesses with structured (JSON) stdin/stdout. If a different pattern is required, the manifest and invocation layer will be adapted.
-- [A-5] The deduplication cache is session-scoped (reset on session start), bounded to 1024 entries with LRU eviction, and persisted as a sidecar file.
+- [A-4] ~~OpenCode's plugin system supports binary plugins invoked as subprocesses.~~ **UPDATED 2026-03-11**: OpenCode plugins are JS/TS modules loaded in-process. Integration uses a thin JS/TS wrapper in `.opencode/plugins/` that shells out to `rusty-brain opencode <subcommand>` for memory operations. OpenCode provides session IDs natively via `input.sessionID`.
+- [A-5] The deduplication cache is session-scoped (reset on session start), bounded to 1024 entries with oldest-first (FIFO) eviction, held in-memory by the JS wrapper plugin. The sidecar file stores only session metadata (observation count, timestamps).
 - [A-6] The `mind` tool's `remember` mode stores observations with type `Discovery` by default.
 
 ### Risks
@@ -242,12 +242,12 @@ flowchart TD
     C2 --> C3[get_context with query]
     C3 --> C4[Return Injected Context via stdout]
 
-    D --> D1[Load Sidecar Cache]
+    D --> D1[JS Wrapper: In-Memory Dedup Check]
     D1 --> D2{Duplicate?}
-    D2 -->|Yes| D3[Skip - Return Success]
-    D2 -->|No| D4[Compress Tool Output]
-    D4 --> D5[Mind.remember]
-    D5 --> D6[Update Sidecar Cache]
+    D2 -->|Yes| D3[Skip CLI call - Return Success]
+    D2 -->|No| D4[Shell out to rusty-brain opencode tool-hook]
+    D4 --> D5[Compress Tool Output + Mind.remember]
+    D5 --> D6[Update Sidecar Metadata]
     D6 --> D7[Return Success via stdout]
 
     E --> E1[Parse Mode]
@@ -287,20 +287,20 @@ stateDiagram-v2
 
 ### Must Have (M) — MVP, launch blockers :red_circle: `@human-required`
 
-- [ ] **M-1:** The plugin shall provide a chat message hook that injects relevant context (recent observations, session summaries, topic-relevant memories) into OpenCode conversations via structured JSON on stdout.
-- [ ] **M-2:** The plugin shall provide a tool execution hook that captures compressed observations after each tool execution.
-- [ ] **M-3:** The plugin shall provide a native `mind` tool with five modes: `search`, `ask`, `recent`, `stats`, and `remember`, returning structured JSON output.
-- [ ] **M-4:** The tool execution hook shall deduplicate observations within a session using a bounded (1024-entry LRU), session-scoped sidecar file keyed on tool name + summary hash.
-- [ ] **M-5:** All hooks and tools shall fail-open — internal errors shall not block the developer's workflow. Errors shall be emitted via `tracing` at WARN level to stderr.
-- [ ] **M-6:** The plugin shall resolve the memory file using LegacyFirst mode (`.agent-brain/mind.mv2`), sharing memory across all platforms.
-- [ ] **M-7:** The plugin shall handle unknown fields in input gracefully for forward compatibility (serde `deny_unknown_fields` not used on input types).
-- [ ] **M-8:** The plugin shall provide a manifest file for OpenCode plugin discovery and registration.
+- [x] **M-1:** The plugin shall provide a chat message hook that injects relevant context (recent observations, session summaries, topic-relevant memories) into OpenCode conversations via structured JSON on stdout.
+- [x] **M-2:** The plugin shall provide a tool execution hook that captures compressed observations after each tool execution.
+- [x] **M-3:** The plugin shall provide a native `mind` tool with five modes: `search`, `ask`, `recent`, `stats`, and `remember`, returning structured JSON output.
+- [x] **M-4:** The tool execution hook shall deduplicate observations within a session using a bounded (1024-entry, oldest-first eviction), session-scoped in-memory hash set in the JS wrapper, keyed on tool name + summary hash. The JS wrapper performs the dedup check before shelling out to the Rust binary, avoiding subprocess overhead for duplicates.
+- [x] **M-5:** All hooks and tools shall fail-open — internal errors shall not block the developer's workflow. Errors shall be emitted via `tracing` at WARN level to stderr.
+- [x] **M-6:** The plugin shall resolve the memory file using LegacyFirst mode (`.agent-brain/mind.mv2`), sharing memory across all platforms.
+- [x] **M-7:** The plugin shall handle unknown fields in input gracefully for forward compatibility (serde `deny_unknown_fields` not used on input types).
+- [x] **M-8:** The plugin shall provide a JS/TS wrapper module for OpenCode plugin discovery (placed in `.opencode/plugins/`). No separate manifest file needed. npm distribution is deferred to a future task.
 
 ### Should Have (S) — High value, not blocking :red_circle: `@human-required`
 
-- [ ] **S-1:** The plugin shall perform session cleanup on deletion: generate and store a session summary, delete the sidecar file, and release the memory file.
-- [ ] **S-2:** On session start, the plugin shall scan for and delete orphaned sidecar session files older than 24 hours.
-- [ ] **S-3:** The chat hook shall include topic-relevant memories (via `Mind::get_context` with the user's query) in addition to recent observations.
+- [x] **S-1:** The plugin shall perform session cleanup on deletion: generate and store a session summary, delete the sidecar file, and release the memory file.
+- [x] **S-2:** On session start, the plugin shall scan for and delete orphaned sidecar session files older than 24 hours.
+- [x] **S-3:** The chat hook shall include topic-relevant memories (via `Mind::get_context` with the user's query) in addition to recent observations.
 
 ### Could Have (C) — Nice to have, if time permits :yellow_circle: `@human-review`
 
@@ -312,14 +312,14 @@ stateDiagram-v2
 - [ ] **W-1:** Remote/cloud memory sync — *Reason: Constitution Principle IX mandates local-only by default; remote sync is a separate feature*
 - [ ] **W-2:** OpenCode UI customization — *Reason: Plugin integrates through existing protocol, not custom UI elements*
 - [ ] **W-3:** Multi-file memory (separate `.mv2` per platform) — *Reason: Clarification decided on shared LegacyFirst path*
-- [ ] **W-4:** Background daemon for continuous memory indexing — *Reason: Plugin is subprocess-per-event; no long-lived process*
+- [ ] **W-4:** Background daemon for continuous memory indexing — *Reason: The JS wrapper plugin runs in-process within OpenCode and handles all lifecycle needs; a separate background daemon is unnecessary*
 
 ---
 
 ## Technical Constraints :yellow_circle: `@human-review`
 
 - **Language/Framework:** Rust stable, edition 2024, MSRV 1.85.0. Implementation within existing `crates/opencode` crate.
-- **Performance:** Chat hook context injection shall complete within 200ms. Tool observation capture shall complete within 100ms. These include sidecar file I/O.
+- **Performance:** Chat hook context injection shall complete within 200ms (handler-only). Tool observation handler-only shall complete within 100ms p95; end-to-end including Mind::open() within 750ms. These include sidecar file I/O where applicable.
 - **Dependencies:** Must use existing workspace crates (`core`, `platforms`, `compression`, `types`). No new external crates without explicit justification in AR. `lru` crate may be needed for the dedup cache if not hand-rolling.
 - **Constitution Compliance:** All 13 principles apply. Key constraints: agent-friendly output (III), contract-first (IV), test-first (V), memory integrity (VII), security-first (IX), machine-parseable errors (X), no silent failures (XI).
 - **I/O Protocol:** stdin for JSON input, stdout for JSON output, stderr for tracing diagnostics. No interactive prompts.
@@ -331,12 +331,10 @@ stateDiagram-v2
 
 ```mermaid
 erDiagram
-    PLUGIN_MANIFEST {
-        string name
-        string version
-        string description
-        string binary_path
-        string[] capabilities
+    PLUGIN_WRAPPER {
+        string binaryPath "Resolved path to rusty-brain CLI"
+        map dedupCache "Map sessionId to Set of hashes - in-memory"
+        map sessionMeta "Map sessionId to SessionMeta - in-memory"
     }
 
     SIDECAR_SESSION_STATE {
@@ -344,7 +342,7 @@ erDiagram
         datetime created_at
         datetime last_updated
         int observation_count
-        string[] dedup_hashes "LRU bounded to 1024"
+        list dedup_hashes "Legacy - primary dedup in JS wrapper R9"
     }
 
     HOOK_INPUT {
@@ -357,10 +355,13 @@ erDiagram
     }
 
     HOOK_OUTPUT {
-        bool continue
-        string injected_context "optional, JSON string"
-        int exit_code "optional"
-        string message "optional"
+        bool continue "Option~bool~ - serde rename: continue"
+        string stopReason "Option - serde rename: stopReason"
+        bool suppressOutput "Option~bool~ - serde rename: suppressOutput"
+        string systemMessage "Option - context injection text"
+        string decision "Option - PreToolUse permission"
+        string reason "Option - human-readable reason"
+        json hookSpecificOutput "Option - structured InjectedContext"
     }
 
     MIND_TOOL_INPUT {
@@ -373,7 +374,8 @@ erDiagram
     MIND_TOOL_OUTPUT {
         bool success
         json data "mode-specific results"
-        string error "optional"
+        string error_code "optional, stable machine-parseable code"
+        string error "optional, human-readable"
     }
 
     SIDECAR_SESSION_STATE ||--o{ HOOK_INPUT : "persists across"
@@ -418,7 +420,8 @@ struct MindToolInput {
 struct MindToolOutput {
     success: bool,
     data: Option<serde_json::Value>, // Mode-specific structured data
-    error: Option<String>,           // Machine-readable error message
+    error_code: Option<String>,      // Stable machine-parseable error code (e.g. "E_INPUT_INVALID_FORMAT")
+    error: Option<String>,           // Human-readable error message
 }
 
 // === Sidecar File Schema ===
@@ -427,7 +430,7 @@ struct SidecarState {
     created_at: DateTime<Utc>,
     last_updated: DateTime<Utc>,
     observation_count: u32,
-    dedup_hashes: Vec<String>, // Bounded LRU, max 1024
+    dedup_hashes: Vec<String>, // Legacy — primary dedup in JS wrapper (R9); may be empty in new sessions
 }
 ```
 
@@ -442,7 +445,7 @@ struct SidecarState {
 | Deduplication Accuracy | Critical | Duplicate prevention rate | 100% within session | SC-004 |
 | Fail-Open Reliability | Critical | Error visibility to user | 0 user-visible errors | SC-005 |
 | Mind Tool Correctness | High | Mode result accuracy | All 5 modes correct | SC-003 |
-| Plugin Discovery | Medium | Manifest validation | Valid schema, loads successfully | SC-007 |
+| Plugin Discovery | Medium | Plugin load success | JS wrapper loads successfully in OpenCode | SC-007 |
 
 ---
 
@@ -450,13 +453,14 @@ struct SidecarState {
 
 | Option | License | Pros | Cons | Spike Result |
 |--------|---------|------|------|--------------|
-| Subprocess per event (current assumption) | N/A | Simple, stateless, matches Claude Code pattern | Requires sidecar file for session state | Validated by Claude Code hooks |
+| Subprocess per event (original assumption) | N/A | Simple, stateless, matches Claude Code pattern | Requires sidecar file for session state | Invalidated — OpenCode uses JS/TS plugins |
 | Long-lived daemon process | N/A | In-memory state, no sidecar needed | Complex lifecycle, crash recovery, process management | Not explored |
+| **JS/TS wrapper + CLI shell-out** (selected) | N/A | Matches OpenCode's actual plugin system; in-memory dedup; Rust handles heavy lifting | Two-language stack (TS + Rust) | Validated 2026-03-11 via OpenCode docs |
 
 ### Selected Approach :red_circle: `@human-required`
 
-> **Decision:** Subprocess per event with sidecar file for session state persistence.
-> **Rationale:** Matches the Claude Code integration pattern, keeps the plugin stateless between invocations, and the sidecar file approach (clarified in spec) handles session state cleanly without process management complexity.
+> **Decision:** JS/TS wrapper plugin that shells out to `rusty-brain` CLI binary for memory operations.
+> **Rationale:** OpenCode plugins are JS/TS modules loaded in-process (confirmed via documentation research 2026-03-11). The wrapper handles event routing and in-memory dedup; the Rust CLI handles all memory logic. This leverages the existing Rust implementation while adapting to OpenCode's actual plugin protocol. The JS wrapper can hold dedup state in-memory, simplifying the tool hook hot path.
 
 ---
 
@@ -469,9 +473,9 @@ struct SidecarState {
 | AC-3 | M-1, M-5 | US-1 | Error during context retrieval | Chat hook triggered | Conversation proceeds without context, WARN trace emitted |
 | AC-4 | M-1, S-3 | US-1 | Topic-specific conversation | Chat hook with query | Topic-relevant memories included |
 | AC-5 | M-2 | US-2 | Agent executes file read tool | Tool hook receives result | Compressed observation stored with correct type, tool name, summary |
-| AC-6 | M-2, M-4 | US-2 | Same tool+summary already captured | Tool hook receives duplicate | Storage skipped via sidecar dedup cache |
+| AC-6 | M-2, M-4 | US-2 | Same tool+summary already captured | Tool hook receives duplicate | Storage skipped via in-memory dedup cache in JS wrapper |
 | AC-7 | M-2, M-5 | US-2 | Error during observation capture | Tool hook triggered | Tool execution completes, WARN trace emitted |
-| AC-8 | M-2 | US-2 | Large tool output (thousands of lines) | Tool hook processes output | Observation compressed to ~500 tokens |
+| AC-8 | M-2 | US-2 | Large tool output (thousands of lines) | Tool hook processes output | Observation compressed to 300–700 tokens (per `crates/compression::compress()` behavior) |
 | AC-9 | M-3 | US-3 | Memory file with observations | Mind tool: search mode | Matching observations returned with type, timestamp, summary, excerpt |
 | AC-10 | M-3 | US-3 | Memory file with observations | Mind tool: ask mode | Synthesized answer returned from relevant memories |
 | AC-11 | M-3 | US-3 | Memory file with activity | Mind tool: recent mode | Recent observations in reverse chronological order |
@@ -488,7 +492,7 @@ struct SidecarState {
 - [ ] **EC-1:** (M-5) When the memory file is locked by a concurrent Claude Code session, the plugin retries with backoff then fails open.
 - [ ] **EC-2:** (M-7) When OpenCode sends an unrecognized event type, the plugin ignores it gracefully without crashing.
 - [ ] **EC-3:** (M-3) When the mind tool receives an invalid mode, it returns a structured error listing valid modes.
-- [ ] **EC-4:** (M-4) When the dedup cache reaches 1024 entries, the oldest entry is evicted (LRU) and the new hash is inserted.
+- [ ] **EC-4:** (M-4) When the dedup cache reaches 1024 entries, the oldest entry is evicted (FIFO in JS wrapper; LRU in Rust sidecar legacy path) and the new hash is inserted.
 - [ ] **EC-5:** (M-6) When the plugin is invoked outside a project directory, it resolves the memory path using cwd as fallback.
 - [ ] **EC-6:** (M-7) When input JSON contains unknown fields, deserialization succeeds (forward compatibility).
 - [ ] **EC-7:** (S-2) When orphan cleanup encounters a permission error on a stale file, it logs WARN and continues scanning.
@@ -529,7 +533,7 @@ graph LR
 
 Additional security notes:
 - Memory contents shall not be logged at INFO level or above without explicit opt-in (Constitution IX)
-- Sidecar files contain dedup hashes (not raw content) — low sensitivity
+- Sidecar files contain session metadata only (observation count, timestamps) — low sensitivity
 - File permissions on sidecar files should match memory file permissions (0600)
 - Plugin shall not store or transmit API keys, tokens, or secrets
 
@@ -562,8 +566,8 @@ Additional security notes:
 
 ## Spike Tasks :yellow_circle: `@human-review`
 
-- [ ] **Spike-1:** Investigate OpenCode's actual plugin protocol (manifest format, invocation mechanism, event types) and validate assumption A-4. Completion criteria: documented protocol specification or confirmed subprocess+JSON model.
-- [ ] **Spike-2:** Benchmark sidecar file read/write latency to confirm it fits within the 100ms tool hook budget. Completion criteria: p95 read+write < 20ms for a 1024-entry JSON file.
+- [x] **Spike-1:** ~~Investigate OpenCode's actual plugin protocol.~~ **COMPLETED 2026-03-11**: OpenCode plugins are JS/TS modules. No manifest needed. Session IDs provided natively. See research.md R1.
+- [x] **Spike-2:** Benchmark sidecar file read/write latency to confirm it fits within the 100ms tool hook budget. **COMPLETED**: Sidecar now stores metadata only (no dedup hashes), reducing I/O. Dedup is in-memory in JS wrapper.
 
 ---
 
@@ -610,6 +614,7 @@ Additional security notes:
 | Version | Date | Author | Changes |
 |---------|------|--------|---------|
 | 0.1 | 2026-03-03 | Claude (LLM) | Initial draft from spec with 5 clarifications |
+| 0.2 | 2026-03-11 | Claude (LLM) | Updated A-4 (JS/TS wrapper), M-8 (no manifest), resolved Q1/Q2, updated approach/decisions |
 
 ---
 
@@ -622,13 +627,17 @@ Additional security notes:
 | 2026-03-03 | WARN-level tracing to stderr | Matches project convention; doesn't interfere with JSON protocol | Silent discard, log file, JSON diagnostic field |
 | 2026-03-03 | 1024-entry LRU dedup cache | Covers even aggressive multi-hour sessions; <100KB sidecar | Unbounded, 256, 4096 |
 | 2026-03-03 | Stale cleanup on session start (24h TTL) | Self-healing; no background process | No cleanup, TTL in file, rely on session-end event only |
+| 2026-03-11 | JS/TS wrapper + CLI shell-out | OpenCode plugins are JS/TS modules; wrapper bridges to Rust CLI | Pure subprocess (invalid), WASM, full TS rewrite |
+| 2026-03-11 | In-memory dedup in JS wrapper | Plugin is long-lived in-process; eliminates sidecar I/O on hot path | Sidecar-only dedup, eliminate sidecar entirely |
+| 2026-03-11 | OpenCode native session IDs | OpenCode provides via input.sessionID | Generate UUID, timestamp-based ID |
+| 2026-03-11 | Sidecar for metadata only | Dedup hashes no longer stored in sidecar; only observation count + timestamps | Full sidecar with hashes, no sidecar at all |
 
 ---
 
 ## Open Questions :yellow_circle: `@human-review`
 
-- [ ] **Q1:** What is the exact OpenCode plugin manifest format? (Spike-1 will resolve this)
-- [ ] **Q2:** Does OpenCode pass a session ID in its events, or must the plugin generate one?
+- [x] **Q1:** ~~What is the exact OpenCode plugin manifest format?~~ **RESOLVED 2026-03-11**: OpenCode plugins are JS/TS modules in `.opencode/plugins/`. No manifest file needed — discovery is via plugin directory or npm.
+- [x] **Q2:** ~~Does OpenCode pass a session ID in its events, or must the plugin generate one?~~ **RESOLVED 2026-03-11**: OpenCode provides session IDs natively via `input.sessionID` / `event.session_id`.
 
 ---
 

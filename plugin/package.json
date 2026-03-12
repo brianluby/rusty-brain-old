@@ -1,0 +1,14 @@
+{
+  "name": "rusty-brain-opencode",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "rusty-brain.ts",
+  "description": "OpenCode plugin adapter for rusty-brain persistent memory",
+  "license": "MIT",
+  "dependencies": {
+    "@opencode-ai/plugin": "^1.2.24"
+  },
+  "devDependencies": {
+    "@types/node": "^22"
+  }
+}

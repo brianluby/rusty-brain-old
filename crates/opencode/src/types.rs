@@ -103,7 +103,10 @@ impl MindToolOutput {
 /// File location: `.opencode/session-<id>.json`
 /// File permissions: 0600 (SEC-2)
 ///
-/// Contains only dedup hashes, NOT raw observation content (SEC-4).
+/// Contains session metadata and legacy dedup hashes (SEC-4).
+/// Primary dedup is in-memory in the JS wrapper (R9); the
+/// `dedup_hashes` field is retained for backward compatibility
+/// but SHOULD be empty in new sessions.
 /// Written via atomic temp-file + rename (SEC-11).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SidecarState {
@@ -119,12 +122,14 @@ pub struct SidecarState {
     /// Number of observations stored in this session (non-duplicate).
     pub observation_count: u32,
 
-    /// LRU-bounded dedup cache. Max `MAX_DEDUP_ENTRIES` entries.
-    /// Each entry is a 16-char hex string from `DefaultHasher`.
+    /// Legacy dedup cache — retained for backward compatibility.
+    /// Primary dedup is in-memory in the JS wrapper (FIFO eviction);
+    /// this field SHOULD be empty in new sessions. Max `MAX_DEDUP_ENTRIES`
+    /// entries. Each entry is a 16-char hex string from `DefaultHasher`.
     pub dedup_hashes: Vec<String>,
 }
 
-/// Maximum number of entries in the dedup cache (LRU eviction boundary).
+/// Maximum number of entries in the dedup cache (FIFO eviction boundary).
 pub const MAX_DEDUP_ENTRIES: usize = 1024;
 
 impl SidecarState {

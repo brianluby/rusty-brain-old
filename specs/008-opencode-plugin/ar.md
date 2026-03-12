@@ -2,8 +2,8 @@
 
 > **Document Type:** Architecture Review
 > **Audience:** LLM agents, human reviewers
-> **Status:** Proposed
-> **Last Updated:** 2026-03-03 <!-- @auto -->
+> **Status:** Accepted
+> **Last Updated:** 2026-03-11 <!-- @auto -->
 > **Owner:** brianluby <!-- @human-required -->
 > **Deciders:** brianluby <!-- @human-required -->
 
@@ -51,11 +51,11 @@
 
 ### Decision :red_circle: `@human-required`
 
-> Library-only crate (`crates/opencode`) with handler modules dispatched by the existing CLI binary via new `opencode` subcommands, using stdin/stdout JSON protocol and file-backed sidecar for session state.
+> Library-only crate (`crates/opencode`) with handler modules dispatched by the existing CLI binary via `opencode` subcommands, using stdin/stdout JSON protocol. A thin JS/TS wrapper plugin bridges OpenCode's in-process plugin system to the CLI binary. In-memory dedup in the JS wrapper; sidecar file for session metadata only.
 
 ### TL;DR for Agents :yellow_circle: `@human-review`
 
-> The OpenCode plugin is implemented as a library crate (`crates/opencode`) containing handler modules for chat hooks, tool hooks, mind tool, session cleanup, and sidecar state management. The existing `crates/cli` binary gains an `opencode` subcommand group that reads JSON from stdin and writes JSON to stdout. Each invocation is a stateless subprocess; session state (dedup cache) persists via a sidecar JSON file. All errors fail-open with WARN-level tracing to stderr. Do NOT use `get_mind()` singleton, `deny_unknown_fields`, or log memory contents at INFO level.
+> The OpenCode plugin has two layers: (1) A **JS/TS wrapper** (`plugin/rusty-brain.ts`) loaded by OpenCode's plugin system that handles event routing, in-memory dedup, and custom tool registration; (2) A **Rust library crate** (`crates/opencode`) with handler modules for chat hooks, tool hooks, mind tool, session cleanup, and sidecar management, dispatched via the existing `crates/cli` binary's `opencode` subcommand group. The JS wrapper shells out to `rusty-brain opencode <subcommand>` with JSON stdin/stdout. Dedup is in-memory in the JS wrapper (not sidecar). All errors fail-open with WARN-level tracing to stderr. Do NOT use `get_mind()` singleton, `deny_unknown_fields`, or log memory contents at INFO level. **UPDATED 2026-03-11**: Original assumption of pure subprocess model invalidated; OpenCode plugins are JS/TS modules.
 
 ---
 
@@ -63,10 +63,10 @@
 
 ### Problem Space :red_circle: `@human-required`
 
-The PRD requires integrating rusty-brain with OpenCode via three capabilities: a chat hook (context injection), a tool hook (observation capture with dedup), and a native mind tool (5 modes). The architectural challenge is: how do we structure a plugin that is invoked as a subprocess per event, must persist session state across invocations (dedup cache), and must integrate with three existing crates (`core`, `platforms`, `compression`) while remaining independently testable?
+The PRD requires integrating rusty-brain with OpenCode via three capabilities: a chat hook (context injection), a tool hook (observation capture with dedup), and a native mind tool (5 modes). OpenCode plugins are JS/TS modules loaded in-process (confirmed 2026-03-11), so the architecture has two layers: a thin JS/TS wrapper handling event routing and in-memory dedup, and Rust handler logic invoked via CLI shell-out. The architectural challenge is: how do we structure a two-layer plugin (JS wrapper + Rust library) that integrates with three existing crates (`core`, `platforms`, `compression`) while remaining independently testable?
 
 The key tensions are:
-1. **Statelessness vs. session state** — subprocess-per-event means no in-process state, but deduplication requires session-scoped memory
+1. **Two-language stack** — JS/TS wrapper for OpenCode integration, Rust for memory logic; must keep the boundary clean
 2. **Binary topology** — single binary vs. multiple binaries vs. extending the existing CLI
 3. **Testability** — I/O (stdin/stdout) must be separable from business logic for unit testing
 4. **Cross-platform reuse** — handler logic should be reusable if a third platform (Cursor, Zed, etc.) is added later
@@ -76,14 +76,17 @@ The key tensions are:
 **This AR decides:**
 - Internal module structure of `crates/opencode`
 - Binary entry point topology (how OpenCode invokes the plugin)
+- JS/TS wrapper structure and responsibilities
 - Sidecar file management approach
 - How handler logic composes with existing `core`, `platforms`, and `compression` crates
 
 **This AR does NOT decide:**
-- OpenCode's specific manifest format (deferred to Spike-1 in PRD)
-- Whether OpenCode passes session IDs or the plugin generates them (deferred to Spike-1)
 - Changes to existing crates (`core`, `platforms`, `compression`, `types`)
 - The Claude Code hook architecture (unaffected)
+
+**Previously deferred, now resolved:**
+- ~~OpenCode's specific manifest format (Spike-1)~~ → RESOLVED 2026-03-11: JS/TS wrapper module, no manifest
+- ~~Whether OpenCode passes session IDs (Spike-1)~~ → RESOLVED 2026-03-11: OpenCode provides natively via `input.sessionID`
 
 ### Current State :green_circle: `@llm-autonomous`
 
@@ -110,11 +113,11 @@ The `crates/platforms` crate already provides `opencode_adapter()`, `detect_plat
 | M-1 | Chat hook injects context via JSON stdout | Needs a handler module that reads `HookInput` from stdin, calls `Mind::get_context`, and writes `HookOutput` to stdout |
 | M-2 | Tool hook captures compressed observations | Needs a handler module that reads `HookInput`, calls `compress()` + `Mind::remember`, writes `HookOutput` |
 | M-3 | Mind tool with 5 modes (search/ask/recent/stats/remember) | Needs a dispatcher that routes by mode to corresponding `Mind` API calls, with new `MindToolInput`/`MindToolOutput` types |
-| M-4 | Dedup via 1024-entry LRU sidecar file | Needs a sidecar module with atomic read/write, LRU eviction, and hash computation |
+| M-4 | Dedup via 1024-entry in-memory cache (JS wrapper, FIFO eviction) | Primary dedup in JS wrapper (in-memory `Map<sessionId, Set<hash>>`, oldest-first/FIFO eviction); Rust sidecar module retains session metadata (observation count, timestamps) for cleanup. Rust sidecar legacy path uses Vec-based LRU with promotion on hit. |
 | M-5 | Fail-open with WARN tracing to stderr | All handler entry points must catch panics and errors, returning valid JSON stdout regardless |
 | M-6 | LegacyFirst memory path resolution | Handlers call `resolve_memory_path(cwd, "opencode", false)` |
 | M-7 | Forward-compatible input deserialization | Input types must not use `deny_unknown_fields`; use `#[serde(flatten)]` or ignore extras |
-| M-8 | Plugin manifest file | Static file or generated manifest; does not require runtime code |
+| M-8 | JS/TS wrapper plugin for OpenCode discovery | JS/TS module in `plugin/rusty-brain.ts` that registers hooks and tools via `@opencode-ai/plugin` API; shells out to `rusty-brain opencode <subcommand>` for memory operations |
 | S-1 | Session cleanup on deletion | Handler module that reads sidecar, generates summary via `Mind::save_session_summary`, deletes sidecar |
 | S-2 | Orphan cleanup on session start | Sidecar module scans directory for stale files (>24h) |
 | S-3 | Topic-relevant context injection | Chat hook passes user query to `Mind::get_context(Some(query))` |
@@ -305,8 +308,16 @@ Option 3 was rejected because it violates testability (Constitution V) and reusa
 
 ```mermaid
 graph TD
-    subgraph OpenCode Process
+    subgraph "OpenCode Process (in-process)"
         OC[OpenCode Editor]
+        subgraph "JS/TS Wrapper Plugin (plugin/rusty-brain.ts)"
+            JSWrap[Event Router + In-Memory Dedup]
+            JSDedup["dedupCache: Map&lt;sessionId, Set&lt;hash&gt;&gt;"]
+            JSMeta["sessionMeta: Map&lt;sessionId, SessionMeta&gt;"]
+            JSTool[Custom mind tool registration]
+        end
+        OC -->|"hooks/events"| JSWrap
+        OC -->|"tool() API"| JSTool
     end
 
     subgraph "rusty-brain binary (crates/cli)"
@@ -343,11 +354,14 @@ graph TD
 
     subgraph "Filesystem"
         Core -->|".agent-brain/mind.mv2"| MV2[Memory File]
-        SidecarMod -->|".opencode/session-id.json"| SF[Sidecar File]
+        SidecarMod -->|".opencode/session-id.json"| SF[Sidecar File - metadata only]
     end
 
-    OC -->|stdin JSON| Entry
-    Entry -->|stdout JSON| OC
+    JSWrap -->|"$ rusty-brain opencode chat-hook"| Entry
+    JSWrap -->|"$ rusty-brain opencode tool-hook"| Entry
+    JSTool -->|"$ rusty-brain opencode mind"| Entry
+    JSWrap -->|"dedup check"| JSDedup
+    Entry -->|stdout JSON| JSWrap
     Entry -->|stderr tracing| Logs[stderr]
 ```
 
@@ -360,11 +374,12 @@ graph TD
 | Component | Responsibility | Interface | Dependencies |
 |-----------|---------------|-----------|--------------|
 | chat_hook module | Read `HookInput` from stdin, resolve memory path, call `Mind::get_context`, return `HookOutput` with injected context | `fn handle_chat_hook(input: &HookInput, cwd: &Path) -> Result<HookOutput, RustyBrainError>` | `core::Mind`, `platforms::resolve_memory_path` |
-| tool_hook module | Read `HookInput`, check sidecar for dedup, compress tool output, call `Mind::remember`, update sidecar | `fn handle_tool_hook(input: &HookInput, cwd: &Path) -> Result<HookOutput, RustyBrainError>` | `core::Mind`, `compression::compress`, `sidecar` |
+| tool_hook module | Read `HookInput`, compress tool output, call `Mind::remember`, update sidecar metadata. **Note**: Dedup is handled in-memory by the JS wrapper before CLI shell-out; the Rust handler only receives non-duplicate observations. | `fn handle_tool_hook(input: &HookInput, cwd: &Path) -> Result<HookOutput, RustyBrainError>` | `core::Mind`, `compression::compress`, `sidecar` |
 | mind_tool module | Read `MindToolInput`, dispatch by mode to Mind APIs, return `MindToolOutput` | `fn handle_mind_tool(input: &MindToolInput, cwd: &Path) -> Result<MindToolOutput, RustyBrainError>` | `core::Mind` |
-| sidecar module | Load/save session state, LRU dedup cache, hash computation, stale file cleanup | `fn load(path) -> Result<SidecarState, RustyBrainError>`, `fn save(path, state) -> Result<(), RustyBrainError>`, `fn is_duplicate(state, hash) -> bool` (infallible: pure `Vec` lookup), `fn cleanup_stale(dir, max_age)` (best-effort fail-open per M-5; logs warnings, never propagates errors) | `serde_json`, `std::fs` |
+| sidecar module | Load/save session metadata, legacy dedup support, hash computation, stale file cleanup. **Note**: Primary dedup is in-memory in the JS wrapper (R9); Rust sidecar functions are retained for backward compatibility and metadata persistence. | `fn load(path) -> Result<SidecarState, RustyBrainError>`, `fn save(path, state) -> Result<(), RustyBrainError>`, `fn is_duplicate(state, hash) -> bool` (infallible: pure `Vec` lookup; legacy path), `fn cleanup_stale(dir, max_age)` (best-effort fail-open per M-5; logs warnings, never propagates errors) | `serde_json`, `std::fs` |
 | session_cleanup module | Read sidecar for observation metadata, generate summary, call `Mind::save_session_summary`, delete sidecar | `fn handle_session_cleanup(session_id: &str, cwd: &Path) -> Result<HookOutput, RustyBrainError>` | `core::Mind`, `sidecar` |
 | CLI opencode subcommands | Parse subcommands, read stdin, call library handlers, write stdout, catch errors for fail-open | clap-derive `Opencode` subcommand enum | `crates/opencode` library |
+| **JS/TS wrapper plugin** (NEW 2026-03-11) | Bridge OpenCode's in-process plugin system to CLI binary. Handle event routing, in-memory dedup, custom tool registration, session lifecycle tracking | TypeScript module exporting `Plugin` type with hooks object | `@opencode-ai/plugin`, `node:child_process` `execFile` for CLI invocation |
 
 ### Data Flow :green_circle: `@llm-autonomous`
 
@@ -396,35 +411,33 @@ sequenceDiagram
 ```mermaid
 sequenceDiagram
     participant OC as OpenCode
+    participant JSW as JS Wrapper (in-process)
     participant CLI as rusty-brain CLI
     participant TH as tool_hook module
-    participant SC as sidecar module
     participant Comp as compression crate
     participant Mind as Mind API
+    participant SC as sidecar module
     participant FS as Filesystem
 
-    OC->>CLI: stdin: HookInput JSON (with tool_name, tool_response)
-    CLI->>TH: handle_tool_hook(input, cwd)
-    TH->>SC: load(sidecar_path)
-    SC->>FS: read session-id.json
-    FS-->>SC: SidecarState
-    SC-->>TH: state
-    TH->>TH: compute hash(tool_name + summary)
-    TH->>SC: is_duplicate(state, hash)
-    alt duplicate
-        SC-->>TH: true
-        TH-->>CLI: HookOutput { continue: true }
+    OC->>JSW: tool.execute.after event
+    JSW->>JSW: compute hash(tool_name + summary)
+    JSW->>JSW: check in-memory dedupCache
+    alt duplicate (in-memory)
+        JSW-->>OC: return (skip CLI call)
     else new observation
-        SC-->>TH: false
+        JSW->>CLI: stdin: HookInput JSON (via execFile)
+        CLI->>TH: handle_tool_hook(input, cwd)
         TH->>Comp: compress(config, tool_name, output)
         Comp-->>TH: CompressedResult
         TH->>Mind: mind.remember(obs_type, tool_name, summary, content)
         Mind-->>TH: observation_id
-        TH->>SC: add_hash(state, hash) + save(path, state)
+        TH->>SC: update sidecar metadata (observation_count)
         SC->>FS: write session-id.json (atomic)
         TH-->>CLI: HookOutput { continue: true }
+        CLI-->>JSW: stdout: HookOutput JSON
+        JSW->>JSW: increment sessionMeta.observationCount
+        JSW-->>OC: return
     end
-    CLI->>OC: stdout: HookOutput JSON
 ```
 
 ### Interface Definitions :yellow_circle: `@human-review`
@@ -485,7 +498,7 @@ pub struct SidecarState {
     pub created_at: DateTime<Utc>,
     pub last_updated: DateTime<Utc>,
     pub observation_count: u32,
-    pub dedup_hashes: Vec<String>, // Bounded LRU, max 1024
+    pub dedup_hashes: Vec<String>, // Legacy — primary dedup in JS wrapper (R9); may be empty in new sessions
 }
 ```
 
@@ -597,17 +610,17 @@ graph TD
 
 > :warning: **Critical for LLM Agents:**
 
-- [ ] **DO NOT** use `deny_unknown_fields` on any input deserialization struct *(PRD M-7 — forward compatibility)*
-- [ ] **DO NOT** use `get_mind()` singleton — each subprocess invocation creates its own `Mind` instance *(subprocess-per-event model)*
-- [ ] **DO NOT** log memory contents (observations, search results) at INFO level or above *(Constitution IX — security-first)*
-- [ ] **DO NOT** add interactive prompts or user-facing `eprintln!` in library code *(Constitution III — agent-friendly)*
-- [ ] **DO NOT** add new external crates without explicit justification *(Constitution XIII)*
-- [ ] **DO NOT** read/write stdin/stdout in `crates/opencode` library code — I/O belongs in `crates/cli` only
-- [ ] **MUST** wrap all handler entry points in fail-open catch-all *(PRD M-5)*
-- [ ] **MUST** use atomic writes (temp + rename) for sidecar file updates *(Constitution VII — memory integrity)*
-- [ ] **MUST** use `resolve_memory_path(cwd, "opencode", false)` for LegacyFirst path resolution *(PRD M-6)*
-- [ ] **MUST** emit errors via `tracing::warn!` to stderr *(PRD M-5, Constitution XI)*
-- [ ] **MUST** write tests before implementation *(Constitution V — test-first, non-negotiable)*
+- [x] **DO NOT** use `deny_unknown_fields` on any input deserialization struct *(PRD M-7 — forward compatibility)*
+- [x] **DO NOT** use `get_mind()` singleton — each subprocess invocation creates its own `Mind` instance *(subprocess-per-event model)*
+- [x] **DO NOT** log memory contents (observations, search results) at INFO level or above *(Constitution IX — security-first)*
+- [x] **DO NOT** add interactive prompts or user-facing `eprintln!` in library code *(Constitution III — agent-friendly)*
+- [x] **DO NOT** add new external crates without explicit justification *(Constitution XIII)*
+- [x] **DO NOT** read/write stdin/stdout in `crates/opencode` library code — I/O belongs in `crates/cli` only
+- [x] **MUST** wrap all handler entry points in fail-open catch-all *(PRD M-5)*
+- [x] **MUST** use atomic writes (temp + rename) for sidecar file updates *(Constitution VII — memory integrity)*
+- [x] **MUST** use `resolve_memory_path(cwd, "opencode", false)` for LegacyFirst path resolution *(PRD M-6)*
+- [x] **MUST** emit errors via `tracing::warn!` to stderr *(PRD M-5, Constitution XI)*
+- [x] **MUST** write tests before implementation *(Constitution V — test-first, non-negotiable)*
 
 ---
 
@@ -631,7 +644,7 @@ graph TD
 | Risk | Likelihood | Impact | Mitigation |
 |------|------------|--------|------------|
 | Sidecar file corruption on concurrent write (OpenCode sends parallel hook events) | Low | Med | Atomic writes (temp + rename); best-effort dedup without file locks |
-| OpenCode manifest format incompatible with CLI subcommand invocation | Med | Med | Manifest is a static file; can be adapted to call binary with any arguments |
+| JS wrapper unable to locate or invoke CLI binary | Med | Med | Binary path resolution checks PATH then falls back to ~/.cargo/bin/rusty-brain; fail-open if not found |
 | Vec-based LRU performance degrades with future cache size increases | Low | Low | 1024 entries is well within O(n) performance; can switch to `lru` crate if needed |
 | CLI binary startup time increases with opencode dependencies | Low | Low | Only loads opencode code paths when subcommand is invoked (clap lazy dispatch) |
 
@@ -649,7 +662,8 @@ graph TD
 6. **Session cleanup handler** (`crates/opencode/src/session_cleanup.rs`) — summary generation, sidecar deletion
 7. **Fail-open wrapper** (`crates/opencode/src/lib.rs`) — `handle_with_failopen` utility
 8. **CLI subcommands** (`crates/cli/src/opencode.rs`) — clap subcommand definitions, stdin/stdout I/O, handler dispatch
-9. **Plugin manifest** — static JSON/TOML file for OpenCode discovery
+9. **JS/TS wrapper plugin** (`plugin/rusty-brain.ts`) — OpenCode event routing, in-memory dedup, custom mind tool, session lifecycle, shell-out to CLI binary
+10. **Plugin package** (`plugin/package.json`, `plugin/tsconfig.json`) — npm package with `@opencode-ai/plugin` dependency
 
 ### Testing Strategy :green_circle: `@llm-autonomous`
 
@@ -685,9 +699,9 @@ graph TD
   - **Why:** Adds a dependency for a trivial data structure at n=1024
   - **Instead:** Vec-based LRU with front-removal is sufficient
 
-- **Don't:** Store raw observation content in the sidecar file
-  - **Why:** Increases file size and sensitivity
-  - **Instead:** Store only dedup hashes (16-byte hex strings)
+- **Don't:** Store raw observation content or dedup hashes in the sidecar file
+  - **Why:** Increases file size and sensitivity; dedup is now in-memory in JS wrapper (R9)
+  - **Instead:** Store only session metadata (observation count, timestamps)
 
 ---
 
@@ -699,7 +713,7 @@ Full details in specs/008-opencode-plugin/sec.md (pending).
 
 - **Authentication:** N/A — local filesystem access only
 - **Authorization:** File permissions (0600) on sidecar files to prevent unauthorized access
-- **Data handling:** Sidecar files contain only dedup hashes (not raw content); memory file accessed via existing `Mind` API with its own file locking
+- **Data handling:** Sidecar files contain only session metadata (observation count, timestamps); dedup hashes are held in-memory by the JS wrapper only. Memory file accessed via existing `Mind` API with its own file locking
 
 ### Observability :green_circle: `@llm-autonomous`
 
@@ -748,8 +762,8 @@ N/A — greenfield implementation. No existing OpenCode integration to migrate f
 
 ## Open Questions :yellow_circle: `@human-review`
 
-- [ ] **Q1:** What is OpenCode's exact plugin manifest format? (PRD Spike-1)
-- [ ] **Q2:** Does the `opencode` subcommand group need a dedicated `--stdin` flag, or should it always read from stdin? (Implementer decides based on testing ergonomics)
+- [x] **Q1:** ~~What is OpenCode's exact plugin manifest format?~~ **RESOLVED 2026-03-11**: No manifest needed. OpenCode discovers JS/TS plugins from `.opencode/plugins/` directory or npm.
+- [x] **Q2:** Does the `opencode` subcommand group need a dedicated `--stdin` flag? **RESOLVED**: Always reads from stdin (implemented in opencode_cmd.rs).
 
 ---
 
@@ -758,6 +772,7 @@ N/A — greenfield implementation. No existing OpenCode integration to migrate f
 | Version | Date | Author | Changes |
 |---------|------|--------|---------|
 | 0.1 | 2026-03-03 | Claude (LLM) | Initial proposal |
+| 0.2 | 2026-03-11 | Claude (LLM) | Added JS/TS wrapper layer; updated architecture diagram, component overview, implementation order; resolved Q1/Q2 |
 
 ---
 
@@ -776,11 +791,11 @@ N/A — greenfield implementation. No existing OpenCode integration to migrate f
 | M-1 | Testability, Performance | :white_check_mark: Good | chat_hook module | `handle_chat_hook` calls `Mind::get_context`, returns `HookOutput` with injected context |
 | M-2 | Testability, Performance | :white_check_mark: Good | tool_hook module | `handle_tool_hook` calls `compress` + `Mind::remember`, updates sidecar |
 | M-3 | Testability | :white_check_mark: Good | mind_tool module | `handle_mind_tool` dispatches by mode to `Mind` search/ask/recent/stats/remember |
-| M-4 | Simplicity | :white_check_mark: Good | sidecar module | Vec-based LRU with 1024-entry bound, loaded/saved per invocation |
+| M-4 | Simplicity | :white_check_mark: Good | JS wrapper (primary) + sidecar module (legacy) | In-memory `Map<sessionId, Set<hash>>` in JS wrapper; Rust sidecar retains metadata for cleanup |
 | M-5 | Fail-open reliability | :white_check_mark: Good | fail-open wrapper | `handle_with_failopen` catches errors + panics, emits WARN trace |
 | M-6 | Simplicity | :white_check_mark: Good | chat_hook, tool_hook | `resolve_memory_path(cwd, "opencode", false)` returns `.agent-brain/mind.mv2` |
 | M-7 | Simplicity | :white_check_mark: Good | types | No `deny_unknown_fields` on `MindToolInput` or `HookInput` deserialization |
-| M-8 | Simplicity | :white_check_mark: Good | manifest file | Static JSON file generated during build/install |
+| M-8 | Simplicity | :white_check_mark: Good | JS/TS wrapper plugin | TypeScript module in `plugin/rusty-brain.ts`; discovered by OpenCode from `.opencode/plugins/` or npm |
 | S-1 | Testability | :white_check_mark: Good | session_cleanup module | `handle_session_cleanup` calls `Mind::save_session_summary`, deletes sidecar |
 | S-2 | Simplicity | :white_check_mark: Good | sidecar module | `cleanup_stale` scans directory, deletes files >24h old |
 | S-3 | Testability | :white_check_mark: Good | chat_hook module | Passes user query to `Mind::get_context(Some(query))` |
