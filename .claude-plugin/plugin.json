@@ -1,6 +1,6 @@
 {
   "name": "rusty-brain",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Persistent AI memory system using memvid video-encoded storage",
   "author": {
     "name": "Brian Luby",

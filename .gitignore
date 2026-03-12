@@ -23,6 +23,8 @@ Thumbs.db
 # Runtime memory/state (never commit mutable artifacts)
 .rusty-brain/
 .agent-brain/
+memvid_files/
+*.mv2.lock
 
 # Node.js (plugin/)
 node_modules/
