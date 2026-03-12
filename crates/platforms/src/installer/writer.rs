@@ -64,11 +64,38 @@ impl ConfigWriter {
             })?;
         }
 
+        // Fsync content + metadata after chmod, before rename.
+        {
+            let file = fs::File::open(temp.path()).map_err(|source| InstallError::IoError {
+                path: temp.path().to_path_buf(),
+                source,
+            })?;
+            file.sync_all().map_err(|source| InstallError::IoError {
+                path: temp.path().to_path_buf(),
+                source,
+            })?;
+        }
+
         // Atomic rename (persist consumes the NamedTempFile).
         temp.persist(target).map_err(|e| InstallError::IoError {
             path: target.clone(),
             source: e.error,
         })?;
+
+        // Sync parent directory to ensure the rename is durable.
+        // On Windows, opening a directory as a file is not supported,
+        // but NTFS provides stronger rename atomicity by default.
+        #[cfg(unix)]
+        {
+            let dir = fs::File::open(parent).map_err(|source| InstallError::IoError {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+            dir.sync_all().map_err(|source| InstallError::IoError {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
 
         Ok(())
     }

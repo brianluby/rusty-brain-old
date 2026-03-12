@@ -30,6 +30,9 @@ pub enum DiagnosticSeverity {
     Warning,
     /// Error diagnostic — a processing failure occurred.
     Error,
+    /// Catch-all for severity levels added in newer versions.
+    #[serde(other)]
+    Unknown,
 }
 
 /// A structured, redacted record of an error or warning during event processing.

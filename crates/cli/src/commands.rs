@@ -8,6 +8,54 @@ use crate::output::{
     self, AskOutput, FindOutput, SearchResultJson, StatsOutput, TimelineEntryJson, TimelineOutput,
 };
 
+/// Maximum fetch size for expanding-batch type filtering to prevent
+/// unbounded growth on stores with skewed type distributions.
+const MAX_TYPE_FILTER_FETCH: usize = 100_000;
+
+/// Fetch items in expanding batches until `limit` items of `filter_type` are
+/// collected or the store is exhausted. Prevents silently omitting valid
+/// matches that fall outside a fixed pre-filter window.
+fn fetch_with_type_filter<T, F>(
+    limit: usize,
+    filter_type: ObservationType,
+    mut fetch: F,
+) -> Result<Vec<T>, CliError>
+where
+    T: HasObsType,
+    F: FnMut(usize) -> Result<Vec<T>, CliError>,
+{
+    let mut fetch_size = limit.saturating_mul(10);
+    loop {
+        let batch = fetch(fetch_size)?;
+        let batch_len = batch.len();
+        let filtered: Vec<T> = batch
+            .into_iter()
+            .filter(|item| *item.obs_type() == filter_type)
+            .collect();
+        if filtered.len() >= limit || batch_len < fetch_size || fetch_size >= MAX_TYPE_FILTER_FETCH
+        {
+            return Ok(filtered.into_iter().take(limit).collect());
+        }
+        fetch_size = fetch_size.saturating_mul(2).min(MAX_TYPE_FILTER_FETCH);
+    }
+}
+
+trait HasObsType {
+    fn obs_type(&self) -> &ObservationType;
+}
+
+impl HasObsType for rusty_brain_core::mind::MemorySearchResult {
+    fn obs_type(&self) -> &ObservationType {
+        &self.obs_type
+    }
+}
+
+impl HasObsType for rusty_brain_core::mind::TimelineEntry {
+    fn obs_type(&self) -> &ObservationType {
+        &self.obs_type
+    }
+}
+
 pub fn run_find(
     mind: &Mind,
     pattern: &str,
@@ -19,22 +67,15 @@ pub fn run_find(
         return Err(CliError::EmptyPattern);
     }
 
-    let fetch_limit = if type_filter.is_some() {
-        limit.saturating_mul(10)
+    let output_results: Vec<SearchResultJson> = if let Some(ref t) = type_filter {
+        let collected =
+            fetch_with_type_filter(limit, *t, |size| Ok(mind.search(pattern, Some(size))?))?;
+        collected.iter().map(Into::into).collect()
     } else {
-        limit
+        let results = mind.search(pattern, Some(limit))?;
+        results.iter().take(limit).map(Into::into).collect()
     };
 
-    let results = mind.search(pattern, Some(fetch_limit))?;
-
-    // Apply post-query type filter.
-    let filtered: Vec<_> = match type_filter {
-        Some(ref t) => results.iter().filter(|r| r.obs_type == *t).collect(),
-        None => results.iter().collect(),
-    };
-
-    let output_results: Vec<SearchResultJson> =
-        filtered.iter().take(limit).map(|r| (*r).into()).collect();
     let find_output = FindOutput {
         count: output_results.len(),
         results: output_results,
@@ -90,22 +131,15 @@ pub fn run_timeline(
     json: bool,
 ) -> Result<(), CliError> {
     // reverse=true for default newest-first; reverse=false for oldest-first
-    let fetch_limit = if type_filter.is_some() {
-        limit.saturating_mul(10)
+    let output_entries: Vec<TimelineEntryJson> = if let Some(ref t) = type_filter {
+        let collected =
+            fetch_with_type_filter(limit, *t, |size| Ok(mind.timeline(size, !oldest_first)?))?;
+        collected.iter().map(Into::into).collect()
     } else {
-        limit
+        let entries = mind.timeline(limit, !oldest_first)?;
+        entries.iter().take(limit).map(Into::into).collect()
     };
 
-    let entries = mind.timeline(fetch_limit, !oldest_first)?;
-
-    // Apply post-query type filter.
-    let filtered: Vec<_> = match type_filter {
-        Some(ref t) => entries.iter().filter(|e| e.obs_type == *t).collect(),
-        None => entries.iter().collect(),
-    };
-
-    let output_entries: Vec<TimelineEntryJson> =
-        filtered.iter().take(limit).map(|e| (*e).into()).collect();
     let timeline_output = TimelineOutput {
         count: output_entries.len(),
         entries: output_entries,

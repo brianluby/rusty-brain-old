@@ -30,6 +30,7 @@ impl Mind {
         content: Option<&str>,
         metadata: Option<&ObservationMetadata>,
     ) -> Result<String, RustyBrainError> {
+        self.require_writable()?;
         self.with_lock(|mind| {
             mind.remember_unlocked(obs_type, tool_name, summary, content, metadata)
         })
@@ -115,6 +116,7 @@ impl Mind {
         modified_files: Vec<String>,
         summary: &str,
     ) -> Result<String, RustyBrainError> {
+        self.require_writable()?;
         let now = Utc::now();
 
         // observation_count is 0: the summary captures decisions and files, not

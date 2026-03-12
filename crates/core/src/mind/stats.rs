@@ -1,12 +1,35 @@
 //! Statistics computation and caching.
 
 use std::collections::HashMap;
+use std::io::Write;
+use std::path::Path;
 
 use chrono::{DateTime, Utc};
 
 use types::{MindStats, ObservationType, RustyBrainError};
 
 use super::Mind;
+
+/// Write data to a sidecar file with crash durability guarantees.
+///
+/// 1. Write to a temp file in the same directory
+/// 2. fsync the temp file
+/// 3. Rename atomically
+/// 4. fsync the parent directory
+fn durable_write_sidecar(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let parent = path.parent().unwrap_or(Path::new("."));
+    let temp_path = path.with_extension("tmp");
+    let mut file = std::fs::File::create(&temp_path)?;
+    file.write_all(data)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&temp_path, path)?;
+    // Sync parent directory to ensure the rename is durable.
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
 
 impl Mind {
     /// Compute memory statistics incrementally.
@@ -101,8 +124,13 @@ impl Mind {
         stats.total_observations = backend_stats.frame_count;
         stats.file_size_bytes = backend_stats.file_size;
 
-        if let Ok(data) = serde_json::to_string(&stats) {
-            let _ = std::fs::write(&cache_path, data);
+        // Only persist the sidecar cache when opened in read-write mode.
+        // Uses write-to-temp-then-rename for atomicity, with fsync on both
+        // the temp file and parent directory for crash durability.
+        if !self.read_only {
+            if let Ok(data) = serde_json::to_string(&stats) {
+                let _ = durable_write_sidecar(&cache_path, data.as_bytes());
+            }
         }
 
         if let Ok(mut cache) = self.cached_stats.lock() {

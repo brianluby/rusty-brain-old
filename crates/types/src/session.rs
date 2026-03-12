@@ -9,12 +9,53 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{AgentBrainError, error_codes};
 
+/// Raw helper for `#[serde(try_from)]` — validates invariants on deserialization.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawSessionSummary {
+    id: String,
+    start_time: DateTime<Utc>,
+    end_time: DateTime<Utc>,
+    observation_count: u64,
+    #[serde(default)]
+    key_decisions: Vec<String>,
+    #[serde(default, rename = "filesModified")]
+    modified_files: Vec<String>,
+    summary: String,
+}
+
+impl TryFrom<RawSessionSummary> for SessionSummary {
+    type Error = String;
+
+    fn try_from(raw: RawSessionSummary) -> Result<Self, Self::Error> {
+        if raw.id.trim().is_empty() {
+            return Err("id must not be empty".to_string());
+        }
+        if raw.summary.trim().is_empty() {
+            return Err("summary must not be empty".to_string());
+        }
+        if raw.end_time < raw.start_time {
+            return Err("end_time must not be before start_time".to_string());
+        }
+        Ok(Self {
+            id: raw.id,
+            start_time: raw.start_time,
+            end_time: raw.end_time,
+            observation_count: raw.observation_count,
+            key_decisions: raw.key_decisions,
+            modified_files: raw.modified_files,
+            summary: raw.summary,
+        })
+    }
+}
+
 /// Aggregated summary of a single agent coding session.
 ///
 /// Serialized with camelCase keys. The `modified_files` field is serialized
 /// as `"filesModified"` to match the upstream JSON contract.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(try_from = "RawSessionSummary")]
 pub struct SessionSummary {
     /// Unique session identifier (must not be empty).
     pub id: String,

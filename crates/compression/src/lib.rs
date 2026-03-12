@@ -38,7 +38,8 @@ use types::ToolType::{Bash, Edit, Glob, Grep, Other, Read, Write};
 /// 6. Build `CompressedResult` with statistics
 ///
 /// The config is expected to be valid (see `CompressionConfig::validate()`).
-/// In debug builds, invalid configs trigger a panic via `debug_assert!`.
+/// Invalid configs are treated as pass-through (no compression applied) with
+/// a warning logged, rather than silently misbehaving in release builds.
 #[must_use]
 pub fn compress(
     config: &CompressionConfig,
@@ -46,11 +47,15 @@ pub fn compress(
     output: &str,
     input_context: Option<&str>,
 ) -> CompressedResult {
-    debug_assert!(
-        config.validate().is_ok(),
-        "invalid CompressionConfig: {}",
-        config.validate().unwrap_err()
-    );
+    if let Err(reason) = config.validate() {
+        tracing::warn!(reason = %reason, "invalid CompressionConfig, skipping compression");
+        return CompressedResult {
+            text: output.to_string(),
+            compression_applied: false,
+            original_size: output.chars().count(),
+            statistics: None,
+        };
+    }
 
     let original_size = output.chars().count();
 

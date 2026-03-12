@@ -7,6 +7,7 @@ mod opencode_cmd;
 mod output;
 
 use std::fmt;
+use std::io::Write as _;
 use std::path::PathBuf;
 
 use clap::Parser;
@@ -133,10 +134,15 @@ fn resolve_cli_memory_path(cli_memory_path: Option<PathBuf>) -> Result<PathBuf, 
 
     let project_dir = std::env::current_dir().map_err(CliError::Io)?;
     let platform_opt_in = std::env::var("MEMVID_PLATFORM_PATH_OPT_IN").is_ok_and(|v| v == "1");
-    let platform = detect_cli_platform();
-    let resolved = platforms::resolve_memory_path(&project_dir, &platform, platform_opt_in)
-        .map_err(CliError::from)?;
-    Ok(resolved.path)
+    if platform_opt_in {
+        let platform = detect_cli_platform();
+        let resolved = platforms::resolve_memory_path(&project_dir, &platform, true)
+            .map_err(CliError::from)?;
+        Ok(resolved.path)
+    } else {
+        // Match bootstrap's fallback chain: .rusty-brain/ > .agent-brain/ > default.
+        Ok(platforms::bootstrap::resolve_effective_path(&project_dir))
+    }
 }
 
 /// Returns `Ok(())` on success, or `Err((error, json_mode))` so `main()`
@@ -148,7 +154,22 @@ fn run() -> Result<(), (CliError, bool)> {
             let _ = e.print();
             return Ok(());
         }
-        Err(e) => e.exit(),
+        Err(e) => {
+            // If --json was explicitly passed, emit structured JSON errors
+            // instead of clap's plain text.
+            let wants_json = std::env::args().any(|a| a == "--json");
+            if wants_json {
+                let err_json = serde_json::json!({
+                    "error": true,
+                    "code": "E_CLI_PARSE",
+                    "message": e.to_string().trim().to_string(),
+                });
+                let _ = serde_json::to_writer(std::io::stderr(), &err_json);
+                let _ = writeln!(std::io::stderr());
+                std::process::exit(1);
+            }
+            e.exit();
+        }
     };
 
     // Initialize tracing subscriber if verbose mode is requested.

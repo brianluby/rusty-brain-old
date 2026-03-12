@@ -39,6 +39,11 @@ pub enum ObservationType {
     Bugfix,
     /// A new feature implemented.
     Feature,
+    /// Catch-all for variants added in newer versions.
+    /// Deserializes unknown strings to this variant instead of failing,
+    /// ensuring forward-compatible reads of stored `.mv2` data.
+    #[serde(other)]
+    Unknown,
 }
 
 impl std::fmt::Display for ObservationType {
@@ -54,6 +59,7 @@ impl std::fmt::Display for ObservationType {
             Self::Refactor => "refactor",
             Self::Bugfix => "bugfix",
             Self::Feature => "feature",
+            Self::Unknown => "unknown",
         };
         f.write_str(s)
     }
@@ -74,11 +80,51 @@ impl std::str::FromStr for ObservationType {
             "refactor" => Ok(Self::Refactor),
             "bugfix" => Ok(Self::Bugfix),
             "feature" => Ok(Self::Feature),
+            "unknown" => Ok(Self::Unknown),
             _ => Err(RustyBrainError::InvalidInput {
                 code: error_codes::E_INPUT_INVALID_FORMAT,
                 message: format!("unknown ObservationType: {s}"),
             }),
         }
+    }
+}
+
+/// Raw helper for `#[serde(try_from)]` — validates invariants on deserialization.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawObservation {
+    id: Ulid,
+    timestamp: DateTime<Utc>,
+    #[serde(rename = "type")]
+    obs_type: ObservationType,
+    #[serde(rename = "toolName")]
+    tool_name: String,
+    summary: String,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    metadata: Option<ObservationMetadata>,
+}
+
+impl TryFrom<RawObservation> for Observation {
+    type Error = String;
+
+    fn try_from(raw: RawObservation) -> Result<Self, Self::Error> {
+        if raw.tool_name.trim().is_empty() {
+            return Err("tool_name must not be empty".to_string());
+        }
+        if raw.summary.trim().is_empty() {
+            return Err("summary must not be empty".to_string());
+        }
+        Ok(Self {
+            id: raw.id,
+            timestamp: raw.timestamp,
+            obs_type: raw.obs_type,
+            tool_name: raw.tool_name,
+            summary: raw.summary,
+            content: raw.content.filter(|c| !c.trim().is_empty()),
+            metadata: raw.metadata,
+        })
     }
 }
 
@@ -89,6 +135,7 @@ impl std::str::FromStr for ObservationType {
 /// `obs_type` is serialized as `"type"` and `tool_name` as `"toolName"`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(try_from = "RawObservation")]
 pub struct Observation {
     /// Unique identifier (ULID), auto-generated on construction.
     /// Lexicographically sortable by creation time.

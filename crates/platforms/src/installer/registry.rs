@@ -21,14 +21,17 @@ impl InstallerRegistry {
         }
     }
 
-    /// Create a registry pre-loaded with all built-in agent installers.
+    /// Create a registry pre-loaded with all production-ready agent installers.
+    ///
+    /// Stub installers (copilot, codex, gemini) are excluded until their
+    /// extension mechanisms are confirmed via spike research. They can still
+    /// be registered manually for testing.
     #[must_use]
     pub fn with_builtins() -> Self {
         let mut registry = Self::new();
         registry.register(agents::opencode_installer());
-        registry.register(agents::copilot_installer());
-        registry.register(agents::codex_installer());
-        registry.register(agents::gemini_installer());
+        // copilot, codex, gemini are stubs — not registered until spike
+        // research confirms their extension formats.
         registry
     }
 
@@ -146,12 +149,13 @@ mod tests {
     }
 
     #[test]
-    fn with_builtins_registers_all_agents() {
+    fn with_builtins_registers_production_agents_only() {
         let registry = InstallerRegistry::with_builtins();
         let agents = registry.agents();
         assert!(agents.contains(&"opencode".to_string()));
-        assert!(agents.contains(&"copilot".to_string()));
-        assert!(agents.contains(&"codex".to_string()));
-        assert!(agents.contains(&"gemini".to_string()));
+        // Stub agents are not registered until their extension formats are confirmed.
+        assert!(!agents.contains(&"copilot".to_string()));
+        assert!(!agents.contains(&"codex".to_string()));
+        assert!(!agents.contains(&"gemini".to_string()));
     }
 }

@@ -212,6 +212,65 @@ pub fn validate_config_path(path: &Path) -> Result<PathBuf, InstallError> {
     Ok(path.to_path_buf())
 }
 
+/// Validate a config path is confined within the given scope root (SEC-4).
+///
+/// Canonicalizes both paths (resolving symlinks) and verifies the target starts
+/// with the scope root. Falls back to lexical prefix check if canonicalization
+/// fails (e.g. target doesn't exist yet).
+///
+/// # Errors
+///
+/// Returns [`InstallError::PathTraversal`] if the path escapes the scope root.
+pub fn validate_config_path_in_scope(
+    path: &Path,
+    scope_root: &Path,
+) -> Result<PathBuf, InstallError> {
+    validate_config_path(path)?;
+
+    // Check containment using both canonical and lexical forms to handle
+    // platform symlinks (e.g. macOS /tmp -> /private/tmp) and paths where
+    // the target parent doesn't exist yet.
+    let canonical_root = scope_root.canonicalize().ok();
+    let lexical_root = scope_root.to_path_buf();
+
+    // Build the target path: try canonicalizing the parent, fall back to raw.
+    let target_with_parent = if let Some(parent) = path.parent() {
+        let canonical_parent = parent.canonicalize().ok();
+        let file_name = path.file_name();
+        (canonical_parent, parent.to_path_buf(), file_name)
+    } else {
+        (None, path.to_path_buf(), None)
+    };
+
+    let (canonical_parent, lexical_parent, file_name) = target_with_parent;
+
+    // Assemble candidate target paths.
+    let canonical_target = canonical_parent.map(|p| match file_name {
+        Some(name) => p.join(name),
+        None => p,
+    });
+    let lexical_target = match file_name {
+        Some(name) => lexical_parent.join(name),
+        None => lexical_parent,
+    };
+
+    // When canonical forms are available for both, use them authoritatively
+    // (prevents symlink escapes). Fall back to lexical only when canonicalization
+    // is unavailable (e.g., parent directory doesn't exist yet).
+    let contained = match (canonical_target.as_ref(), canonical_root.as_ref()) {
+        (Some(target), Some(root)) => target.starts_with(root),
+        _ => lexical_target.starts_with(&lexical_root),
+    };
+
+    if !contained {
+        return Err(InstallError::PathTraversal {
+            path: path.to_path_buf(),
+        });
+    }
+
+    Ok(path.to_path_buf())
+}
+
 /// Resolve the global config directory for an agent, per platform.
 ///
 /// - macOS: `~/Library/Application Support/<agent>/`
