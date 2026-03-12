@@ -48,13 +48,8 @@ impl AgentInstaller for CopilotInstaller {
                 }
                 Ok(None) => {
                     if start.elapsed() >= timeout {
-                        match child.kill() {
-                            Ok(()) => {
-                                let _ = child.wait();
-                            }
-                            Err(_) => {
-                                // If we cannot kill the child, avoid blocking indefinitely on wait.
-                            }
+                        if child.kill().is_ok() {
+                            let _ = child.wait();
                         }
                         return None;
                     }
