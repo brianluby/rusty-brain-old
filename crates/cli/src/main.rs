@@ -164,8 +164,8 @@ fn run() -> Result<(), (CliError, bool)> {
                     "code": "E_CLI_PARSE",
                     "message": e.to_string().trim().to_string(),
                 });
-                let _ = serde_json::to_writer(std::io::stdout(), &err_json);
-                let _ = writeln!(std::io::stdout());
+                let _ = serde_json::to_writer(std::io::stderr(), &err_json);
+                let _ = writeln!(std::io::stderr());
                 std::process::exit(1);
             }
             e.exit();

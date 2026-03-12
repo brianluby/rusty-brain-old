@@ -53,24 +53,24 @@ impl ConfigWriter {
             source,
         })?;
 
-        // Fsync the temp file for crash durability before rename.
-        {
-            let file = fs::File::open(temp.path()).map_err(|source| InstallError::IoError {
-                path: temp.path().to_path_buf(),
-                source,
-            })?;
-            file.sync_all().map_err(|source| InstallError::IoError {
-                path: temp.path().to_path_buf(),
-                source,
-            })?;
-        }
-
         // Set permissions on Unix (SEC-1).
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let perms = fs::Permissions::from_mode(0o644);
             fs::set_permissions(temp.path(), perms).map_err(|source| InstallError::IoError {
+                path: temp.path().to_path_buf(),
+                source,
+            })?;
+        }
+
+        // Fsync content + metadata after chmod, before rename.
+        {
+            let file = fs::File::open(temp.path()).map_err(|source| InstallError::IoError {
+                path: temp.path().to_path_buf(),
+                source,
+            })?;
+            file.sync_all().map_err(|source| InstallError::IoError {
                 path: temp.path().to_path_buf(),
                 source,
             })?;
@@ -83,8 +83,18 @@ impl ConfigWriter {
         })?;
 
         // Sync parent directory to ensure the rename is durable.
-        if let Ok(dir) = fs::File::open(parent) {
-            let _ = dir.sync_all();
+        // On Windows, opening a directory as a file is not supported,
+        // but NTFS provides stronger rename atomicity by default.
+        #[cfg(unix)]
+        {
+            let dir = fs::File::open(parent).map_err(|source| InstallError::IoError {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+            dir.sync_all().map_err(|source| InstallError::IoError {
+                path: parent.to_path_buf(),
+                source,
+            })?;
         }
 
         Ok(())

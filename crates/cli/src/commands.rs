@@ -32,7 +32,8 @@ where
             .into_iter()
             .filter(|item| *item.obs_type() == filter_type)
             .collect();
-        if filtered.len() >= limit || batch_len < fetch_size {
+        if filtered.len() >= limit || batch_len < fetch_size || fetch_size >= MAX_TYPE_FILTER_FETCH
+        {
             return Ok(filtered.into_iter().take(limit).collect());
         }
         fetch_size = fetch_size.saturating_mul(2).min(MAX_TYPE_FILTER_FETCH);

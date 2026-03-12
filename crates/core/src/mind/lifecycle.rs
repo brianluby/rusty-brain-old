@@ -31,8 +31,8 @@ impl Mind {
         // Acquire a cross-process lock BEFORE inspecting filesystem state to
         // prevent races between concurrent Mind::open() calls on first-create
         // or recovery paths.
-        let lock_path = memory_path.clone();
-        Mind::with_startup_lock(&lock_path, move || {
+        let memory_path_for_lock = memory_path.clone();
+        Mind::with_startup_lock(&memory_path_for_lock, move || {
             let action = file_guard::validate_and_open(&memory_path)?;
 
             let backend = Box::new(MemvidStore::new());

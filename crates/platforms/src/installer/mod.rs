@@ -254,22 +254,15 @@ pub fn validate_config_path_in_scope(
         None => lexical_parent,
     };
 
-    // Accept if ANY combination of (canonical/lexical root, canonical/lexical target) matches.
-    let contained = [
-        canonical_target
-            .as_ref()
-            .zip(canonical_root.as_ref())
-            .map(|(t, r)| t.starts_with(r)),
-        canonical_target
-            .as_ref()
-            .map(|t| t.starts_with(&lexical_root)),
-        canonical_root
-            .as_ref()
-            .map(|r| lexical_target.starts_with(r)),
-        Some(lexical_target.starts_with(&lexical_root)),
-    ];
+    // When canonical forms are available for both, use them authoritatively
+    // (prevents symlink escapes). Fall back to lexical only when canonicalization
+    // is unavailable (e.g., parent directory doesn't exist yet).
+    let contained = match (canonical_target.as_ref(), canonical_root.as_ref()) {
+        (Some(target), Some(root)) => target.starts_with(root),
+        _ => lexical_target.starts_with(&lexical_root),
+    };
 
-    if !contained.iter().any(|c| c == &Some(true)) {
+    if !contained {
         return Err(InstallError::PathTraversal {
             path: path.to_path_buf(),
         });
