@@ -5,6 +5,8 @@ use std::path::PathBuf;
 
 use types::{RustyBrainError, error_codes};
 
+use std::path::Path;
+
 use super::Mind;
 
 thread_local! {
@@ -12,6 +14,80 @@ thread_local! {
 }
 
 impl Mind {
+    /// Execute a closure while holding a startup lock, before a Mind instance exists.
+    ///
+    /// This is used during `Mind::open()` to serialize create/open/recovery
+    /// decisions across concurrent processes, preventing races on first-create
+    /// or corruption recovery.
+    pub(crate) fn with_startup_lock<F, T>(memory_path: &Path, f: F) -> Result<T, RustyBrainError>
+    where
+        F: FnOnce() -> Result<T, RustyBrainError>,
+    {
+        use fs2::FileExt;
+
+        let mut lock_os = memory_path.as_os_str().to_os_string();
+        lock_os.push(".lock");
+        let lock_path = PathBuf::from(lock_os);
+
+        // Ensure parent directory exists for the lock file.
+        if let Some(parent) = lock_path.parent() {
+            if !parent.exists() {
+                std::fs::create_dir_all(parent).map_err(|e| RustyBrainError::FileSystem {
+                    code: error_codes::E_FS_IO_ERROR,
+                    message: format!(
+                        "failed to create parent for lock file: {}",
+                        parent.display()
+                    ),
+                    source: Some(e),
+                })?;
+            }
+        }
+
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|e| RustyBrainError::FileSystem {
+                code: error_codes::E_FS_IO_ERROR,
+                message: format!("failed to open startup lock file: {}", lock_path.display()),
+                source: Some(e),
+            })?;
+
+        let max_retries: u32 = 5;
+        for attempt in 0..=max_retries {
+            match lock_file.try_lock_exclusive() {
+                Ok(()) => {
+                    let result = f();
+                    drop(lock_file);
+                    return result;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && attempt < max_retries => {
+                    let delay = std::time::Duration::from_millis(100) * 2u32.pow(attempt);
+                    std::thread::sleep(delay);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    return Err(RustyBrainError::LockTimeout {
+                        code: error_codes::E_LOCK_TIMEOUT,
+                        message: format!(
+                            "failed to acquire startup lock after {max_retries} retries: {}",
+                            lock_path.display()
+                        ),
+                    });
+                }
+                Err(e) => {
+                    return Err(RustyBrainError::FileSystem {
+                        code: error_codes::E_FS_IO_ERROR,
+                        message: format!("failed to acquire startup lock: {}", lock_path.display()),
+                        source: Some(e),
+                    });
+                }
+            }
+        }
+
+        unreachable!()
+    }
+
     /// Execute a closure while holding an exclusive file lock on the `.mv2` file.
     ///
     /// Uses `fs2::FileExt::try_lock_exclusive` with exponential backoff

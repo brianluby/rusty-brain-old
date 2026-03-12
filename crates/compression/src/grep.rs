@@ -64,6 +64,16 @@ pub fn compress(config: &CompressionConfig, output: &str, input_context: Option<
 
     let mut result = String::new();
 
+    // Preserve non-groupable lines (errors, warnings, diagnostics) that would
+    // otherwise be silently dropped when file-style matches exist.
+    if !ungrouped.is_empty() {
+        let _ = writeln!(result, "[Diagnostics ({} lines)]", ungrouped.len());
+        for line in &ungrouped {
+            let _ = writeln!(result, "  {line}");
+        }
+        result.push('\n');
+    }
+
     if let Some(query) = input_context {
         let _ = writeln!(result, "[Grep: {query}]");
     }

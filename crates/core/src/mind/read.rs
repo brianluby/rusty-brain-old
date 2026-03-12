@@ -10,6 +10,13 @@ use super::{MemorySearchResult, Mind, TimelineEntry};
 impl Mind {
     /// Search observations by text query. Returns results ranked by relevance.
     ///
+    /// # Concurrency
+    ///
+    /// Read operations use the backend's snapshot as of `Mind::open()` time.
+    /// Concurrent writers in other processes may commit new observations that
+    /// are not visible to this handle. This is eventual consistency: the next
+    /// `Mind::open()` will see all committed data.
+    ///
     /// # Errors
     ///
     /// Returns `RustyBrainError::Storage` if the backend search fails.

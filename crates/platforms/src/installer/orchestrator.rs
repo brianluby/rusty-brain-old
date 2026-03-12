@@ -13,6 +13,7 @@ use types::install::{
 
 use super::is_valid_agent;
 use super::registry::InstallerRegistry;
+use super::validate_config_path_in_scope;
 use super::writer::ConfigWriter;
 
 /// Coordinates the full install workflow for [`InstallConfig`].
@@ -153,6 +154,21 @@ impl InstallOrchestrator {
         let first_config_path = config_files.first().map(|f| f.target_path.clone());
         let mut is_upgrade = false;
 
+        // Validate all config paths are within scope root before writing (SEC-4).
+        if let InstallScope::Project { root } = scope {
+            for config_file in &config_files {
+                if let Err(e) = validate_config_path_in_scope(&config_file.target_path, root) {
+                    return AgentInstallResult {
+                        agent_name: agent_name.to_string(),
+                        status: InstallStatus::Failed,
+                        config_path: first_config_path,
+                        version_detected: agent_info.version,
+                        error: Some(format!("config path escapes project scope: {e}")),
+                    };
+                }
+            }
+        }
+
         for config_file in &config_files {
             if config_file.target_path.exists() {
                 is_upgrade = true;
@@ -167,6 +183,17 @@ impl InstallOrchestrator {
                     error: Some(e.to_string()),
                 };
             }
+        }
+
+        // Post-install validation: confirm the written config is usable.
+        if let Err(e) = installer.validate(scope) {
+            return AgentInstallResult {
+                agent_name: agent_name.to_string(),
+                status: InstallStatus::Failed,
+                config_path: first_config_path,
+                version_detected: agent_info.version,
+                error: Some(format!("post-install validation failed: {e}")),
+            };
         }
 
         let status = if is_upgrade {

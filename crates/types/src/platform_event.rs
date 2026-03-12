@@ -31,6 +31,9 @@ pub enum EventKind {
     },
     /// The agent session has stopped.
     SessionStop,
+    /// Catch-all for event kinds added in newer versions.
+    #[serde(other)]
+    Unknown,
 }
 
 /// A normalized, typed record of something that happened during an agent session.

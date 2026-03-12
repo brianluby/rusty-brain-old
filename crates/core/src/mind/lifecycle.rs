@@ -23,46 +23,53 @@ impl Mind {
     pub fn open(config: MindConfig) -> Result<Mind, RustyBrainError> {
         config.validate()?;
         let memory_path = config.memory_path.clone();
-        let action = file_guard::validate_and_open(&memory_path)?;
 
         if config.debug {
             tracing::debug!(path = %memory_path.display(), "mind debug mode enabled");
         }
 
-        let backend = Box::new(MemvidStore::new());
-        match action {
-            OpenAction::Create => {
-                backend.create(&memory_path)?;
-                set_file_permissions_0600(&memory_path)?;
-            }
-            OpenAction::Open => {
-                if let Err(e) = backend.open(&memory_path) {
-                    if should_recover_from_open_error(&e) {
-                        tracing::info!(error = %e, path = %memory_path.display(), "corrupted memory file detected, recovering");
-                        file_guard::backup_and_prune(&memory_path, 3)?;
-                        backend.create(&memory_path)?;
-                        set_file_permissions_0600(&memory_path)?;
-                    } else {
-                        return Err(e);
-                    }
-                } else {
-                    // Harden pre-existing stores on normal open as well.
+        // Acquire a cross-process lock BEFORE inspecting filesystem state to
+        // prevent races between concurrent Mind::open() calls on first-create
+        // or recovery paths.
+        let lock_path = memory_path.clone();
+        Mind::with_startup_lock(&lock_path, move || {
+            let action = file_guard::validate_and_open(&memory_path)?;
+
+            let backend = Box::new(MemvidStore::new());
+            match action {
+                OpenAction::Create => {
+                    backend.create(&memory_path)?;
                     set_file_permissions_0600(&memory_path)?;
                 }
+                OpenAction::Open => {
+                    if let Err(e) = backend.open(&memory_path) {
+                        if should_recover_from_open_error(&e) {
+                            tracing::info!(error = %e, path = %memory_path.display(), "corrupted memory file detected, recovering");
+                            file_guard::backup_and_prune(&memory_path, 3)?;
+                            backend.create(&memory_path)?;
+                            set_file_permissions_0600(&memory_path)?;
+                        } else {
+                            return Err(e);
+                        }
+                    } else {
+                        // Harden pre-existing stores on normal open as well.
+                        set_file_permissions_0600(&memory_path)?;
+                    }
+                }
             }
-        }
 
-        let session_id = ulid::Ulid::new().to_string().to_lowercase();
+            let session_id = ulid::Ulid::new().to_string().to_lowercase();
+            tracing::info!(session_id = %session_id, "mind opened");
 
-        tracing::info!(session_id = %session_id, "mind opened");
-
-        Ok(Mind {
-            backend,
-            config,
-            session_id,
-            memory_path,
-            initialized: true,
-            cached_stats: Mutex::new(None),
+            Ok(Mind {
+                backend,
+                config,
+                session_id,
+                memory_path,
+                initialized: true,
+                read_only: false,
+                cached_stats: Mutex::new(None),
+            })
         })
     }
 
@@ -99,6 +106,7 @@ impl Mind {
             session_id,
             memory_path,
             initialized: true,
+            read_only: true,
             cached_stats: Mutex::new(None),
         })
     }
@@ -126,6 +134,7 @@ impl Mind {
             session_id,
             memory_path,
             initialized: true,
+            read_only: false,
             cached_stats: Mutex::new(None),
         })
     }
@@ -140,10 +149,18 @@ fn should_recover_from_open_error(err: &RustyBrainError) -> bool {
         // backup-and-recreate recovery.
         RustyBrainError::Storage { message, .. } => {
             let msg = message.to_lowercase();
+            // Only match high-confidence corruption indicators that align with
+            // classify_open_error's corruption_markers. "invalid" and "cannot be
+            // opened" are excluded — they can match version-incompatible or
+            // permission-denied errors that should NOT trigger destructive
+            // backup-and-recreate recovery.
             msg.contains("corrupt")
-                || msg.contains("invalid")
                 || msg.contains("malformed")
-                || msg.contains("cannot be opened")
+                || msg.contains("checksum")
+                || msg.contains("truncated")
+                || msg.contains("unexpected eof")
+                || msg.contains("bad magic")
+                || msg.contains("not a memvid")
                 || msg.contains("failed to fill whole buffer")
         }
         _ => false,

@@ -53,6 +53,18 @@ impl ConfigWriter {
             source,
         })?;
 
+        // Fsync the temp file for crash durability before rename.
+        {
+            let file = fs::File::open(temp.path()).map_err(|source| InstallError::IoError {
+                path: temp.path().to_path_buf(),
+                source,
+            })?;
+            file.sync_all().map_err(|source| InstallError::IoError {
+                path: temp.path().to_path_buf(),
+                source,
+            })?;
+        }
+
         // Set permissions on Unix (SEC-1).
         #[cfg(unix)]
         {
@@ -69,6 +81,11 @@ impl ConfigWriter {
             path: target.clone(),
             source: e.error,
         })?;
+
+        // Sync parent directory to ensure the rename is durable.
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
 
         Ok(())
     }

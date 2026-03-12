@@ -19,22 +19,27 @@ pub fn run_find(
         return Err(CliError::EmptyPattern);
     }
 
-    let fetch_limit = if type_filter.is_some() {
-        limit.saturating_mul(10)
+    let output_results: Vec<SearchResultJson> = if let Some(ref t) = type_filter {
+        // Fetch in expanding batches until we have enough filtered results
+        // or exhaust the store, to avoid silently omitting valid matches.
+        let mut fetch_size = limit.saturating_mul(10);
+        let collected;
+        loop {
+            let results = mind.search(pattern, Some(fetch_size))?;
+            let batch_len = results.len();
+            let filtered: Vec<_> = results.into_iter().filter(|r| &r.obs_type == t).collect();
+            if filtered.len() >= limit || batch_len < fetch_size {
+                collected = filtered;
+                break;
+            }
+            fetch_size = fetch_size.saturating_mul(2);
+        }
+        collected.iter().take(limit).map(Into::into).collect()
     } else {
-        limit
+        let results = mind.search(pattern, Some(limit))?;
+        results.iter().take(limit).map(Into::into).collect()
     };
 
-    let results = mind.search(pattern, Some(fetch_limit))?;
-
-    // Apply post-query type filter.
-    let filtered: Vec<_> = match type_filter {
-        Some(ref t) => results.iter().filter(|r| r.obs_type == *t).collect(),
-        None => results.iter().collect(),
-    };
-
-    let output_results: Vec<SearchResultJson> =
-        filtered.iter().take(limit).map(|r| (*r).into()).collect();
     let find_output = FindOutput {
         count: output_results.len(),
         results: output_results,
@@ -90,22 +95,27 @@ pub fn run_timeline(
     json: bool,
 ) -> Result<(), CliError> {
     // reverse=true for default newest-first; reverse=false for oldest-first
-    let fetch_limit = if type_filter.is_some() {
-        limit.saturating_mul(10)
+    let output_entries: Vec<TimelineEntryJson> = if let Some(ref t) = type_filter {
+        // Fetch in expanding batches until we have enough filtered results
+        // or exhaust the store, to avoid silently omitting valid matches.
+        let mut fetch_size = limit.saturating_mul(10);
+        let collected;
+        loop {
+            let entries = mind.timeline(fetch_size, !oldest_first)?;
+            let batch_len = entries.len();
+            let filtered: Vec<_> = entries.into_iter().filter(|e| &e.obs_type == t).collect();
+            if filtered.len() >= limit || batch_len < fetch_size {
+                collected = filtered;
+                break;
+            }
+            fetch_size = fetch_size.saturating_mul(2);
+        }
+        collected.iter().take(limit).map(Into::into).collect()
     } else {
-        limit
+        let entries = mind.timeline(limit, !oldest_first)?;
+        entries.iter().take(limit).map(Into::into).collect()
     };
 
-    let entries = mind.timeline(fetch_limit, !oldest_first)?;
-
-    // Apply post-query type filter.
-    let filtered: Vec<_> = match type_filter {
-        Some(ref t) => entries.iter().filter(|e| e.obs_type == *t).collect(),
-        None => entries.iter().collect(),
-    };
-
-    let output_entries: Vec<TimelineEntryJson> =
-        filtered.iter().take(limit).map(|e| (*e).into()).collect();
     let timeline_output = TimelineOutput {
         count: output_entries.len(),
         entries: output_entries,

@@ -15,7 +15,6 @@ use std::sync::Mutex;
 use chrono::{DateTime, Utc};
 
 use crate::backend::MemvidBackend;
-#[cfg(test)]
 use types::error_codes;
 use types::{MindConfig, MindStats, ObservationType};
 
@@ -57,6 +56,7 @@ pub struct Mind {
     session_id: String,
     memory_path: PathBuf,
     initialized: bool,
+    read_only: bool,
     cached_stats: Mutex<Option<MindStats>>,
 }
 
@@ -80,6 +80,22 @@ impl Mind {
     /// Whether the engine has been successfully opened.
     pub fn is_initialized(&self) -> bool {
         self.initialized
+    }
+
+    /// Whether the engine was opened in read-only mode.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// Returns an error if the mind was opened in read-only mode.
+    fn require_writable(&self) -> Result<(), types::RustyBrainError> {
+        if self.read_only {
+            return Err(types::RustyBrainError::InvalidInput {
+                code: error_codes::E_INPUT_INVALID_FORMAT,
+                message: "cannot write: mind opened in read-only mode".to_string(),
+            });
+        }
+        Ok(())
     }
 }
 

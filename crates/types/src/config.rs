@@ -83,6 +83,12 @@ impl MindConfig {
     /// Returns [`AgentBrainError::Configuration`] with code
     /// [`error_codes::E_CONFIG_INVALID_VALUE`] if any invariant is violated.
     pub fn validate(&self) -> Result<(), AgentBrainError> {
+        if self.memory_path.as_os_str().is_empty() {
+            return Err(AgentBrainError::Configuration {
+                code: error_codes::E_CONFIG_INVALID_VALUE,
+                message: "memory_path must not be empty".to_string(),
+            });
+        }
         if !(0.0..=1.0).contains(&self.min_confidence) {
             return Err(AgentBrainError::Configuration {
                 code: error_codes::E_CONFIG_INVALID_VALUE,
@@ -149,7 +155,10 @@ impl MindConfig {
         }
 
         // --- MEMVID_PLATFORM_MEMORY_PATH (explicit override, highest path precedence) ---
-        let explicit_path = std::env::var("MEMVID_PLATFORM_MEMORY_PATH").ok();
+        // Empty values are treated as unset to prevent empty-path configs.
+        let explicit_path = std::env::var("MEMVID_PLATFORM_MEMORY_PATH")
+            .ok()
+            .filter(|p| !p.trim().is_empty());
         if let Some(ref path) = explicit_path {
             cfg.memory_path = PathBuf::from(path);
         }
