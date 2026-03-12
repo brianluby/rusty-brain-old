@@ -129,7 +129,7 @@ pub struct SidecarState {
     pub dedup_hashes: Vec<String>,
 }
 
-/// Maximum number of entries in the dedup cache (LRU eviction boundary).
+/// Maximum number of entries in the dedup cache (FIFO eviction boundary).
 pub const MAX_DEDUP_ENTRIES: usize = 1024;
 
 impl SidecarState {

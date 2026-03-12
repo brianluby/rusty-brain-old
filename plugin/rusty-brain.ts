@@ -10,17 +10,18 @@
 import { type Plugin, tool } from "@opencode-ai/plugin"
 import { execFile } from "node:child_process"
 import { existsSync } from "node:fs"
+import { homedir } from "node:os"
 import { join } from "node:path"
 
 // ---------------------------------------------------------------------------
 // T029: Binary path resolution
 // ---------------------------------------------------------------------------
 
-/** Resolve the path to the `rusty-brain` binary. */
+/** Resolve the path to the `rusty-brain` binary. Returns null if not found. */
 function resolveBinaryPath(): string | null {
   // Check common install locations
   const candidates = [
-    join(process.env.HOME ?? "", ".cargo", "bin", "rusty-brain"),
+    join(homedir(), ".cargo", "bin", "rusty-brain"),
   ]
 
   for (const candidate of candidates) {
@@ -29,14 +30,16 @@ function resolveBinaryPath(): string | null {
     }
   }
 
-  // Fallback: assume it's on PATH
-  return "rusty-brain"
+  // Not found in known locations; caller decides whether to try PATH
+  return null
 }
 
-const binaryPath = resolveBinaryPath()
-if (!binaryPath) {
-  console.warn("[rusty-brain] binary not found — plugin will be inactive")
+const resolvedPath = resolveBinaryPath()
+if (!resolvedPath) {
+  console.warn("[rusty-brain] binary not found at known locations — falling back to PATH lookup")
 }
+/** Binary path used for shell-out: resolved absolute path or PATH fallback. */
+const binaryPath = resolvedPath ?? "rusty-brain"
 
 // ---------------------------------------------------------------------------
 // T030: Shell-out helper
@@ -52,11 +55,9 @@ async function shellOut(
   subcommand: string,
   stdinData: string,
   cwd: string,
-): Promise<unknown | null> {
-  if (!binaryPath) return null
-
+): Promise<unknown> {
   try {
-    return await new Promise<unknown | null>((resolve) => {
+    return await new Promise<unknown>((resolve) => {
       const child = execFile(
         binaryPath,
         ["opencode", subcommand],
@@ -110,7 +111,7 @@ function computeHash(toolName: string, summary: string): string {
   return hash.toString(16).padStart(8, "0")
 }
 
-/** Check if this tool+summary was already seen in this session. LRU at 1024. */
+/** Check if this tool+summary was already seen in this session. FIFO at 1024. */
 function isDuplicate(
   sessionId: string,
   toolName: string,
@@ -123,7 +124,7 @@ function isDuplicate(
     dedupCache.set(sessionId, hashes)
   }
   if (hashes.has(hash)) return true
-  // LRU eviction at 1024 entries
+  // FIFO eviction at 1024 entries
   if (hashes.size >= 1024) {
     const oldest = hashes.values().next().value
     if (oldest !== undefined) hashes.delete(oldest)

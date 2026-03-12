@@ -3,7 +3,7 @@
 **Input**: Design documents from `/specs/008-opencode-plugin/`
 **Prerequisites**: plan.md (required), spec.md (required for user stories), prd.md, ar.md, sec.md, research.md, data-model.md, contracts/
 
-**Tests**: Rust tests complete (70+ tests, Constitution V). JS wrapper verified manually (OpenCode loads plugin successfully).
+**Tests**: Rust tests complete (70+ tests, Constitution V). JS wrapper pending manual verification (T045 deferred to user).
 
 **Organization**: Tasks grouped by user story for independent implementation and testing.
 
@@ -109,7 +109,7 @@
 - [x] T028 [P] Create TypeScript config with strict mode, ESNext target, NodeNext module resolution, and `plugin/` as rootDir in `plugin/tsconfig.json`
 - [x] T029 [US5] Implement binary path resolution in `plugin/rusty-brain.ts`: check `PATH` for `rusty-brain` via `which`/`command -v`, fall back to `~/.cargo/bin/rusty-brain`; log warning via `console.warn()` if not found; export resolved path for use by all hooks
 - [x] T030 [US5] Implement `shellOut(subcommand: string, stdinData: string, cwd: string): Promise<any | null>` helper in `plugin/rusty-brain.ts`: spawn `rusty-brain opencode <subcommand>` via `execFile` from `child_process` (never `exec`, to prevent shell injection); capture stdout JSON, wrap in try/catch for fail-open (log error via `console.warn()`, return null), set CWD from plugin context
-- [x] T031 [US5] Implement in-memory dedup data structures in `plugin/rusty-brain.ts`: `dedupCache: Map<string, Set<string>>` (session-keyed hash sets), `sessionMeta: Map<string, { observationCount: number, createdAt: Date }>`, `computeHash(toolName: string, summary: string): string` function, `isDuplicate(sessionId: string, toolName: string, summary: string): boolean` with 1024-entry LRU eviction per session
+- [x] T031 [US5] Implement in-memory dedup data structures in `plugin/rusty-brain.ts`: `dedupCache: Map<string, Set<string>>` (session-keyed hash sets), `sessionMeta: Map<string, { observationCount: number, createdAt: Date }>`, `computeHash(toolName: string, summary: string): string` function, `isDuplicate(sessionId: string, toolName: string, summary: string): boolean` with 1024-entry FIFO eviction per session (oldest-first, no promotion)
 - [x] T032 [US5] Wire up plugin's default export with Plugin type from `@opencode-ai/plugin`: hooks object with `experimental.chat.system.transform`, `tool.execute.after`, `event` handlers, and `tool` with mind tool; export as default in `plugin/rusty-brain.ts`
 
 **Checkpoint**: Plugin scaffold loads in OpenCode with no-op hooks — verify manually by placing in `.opencode/plugins/`
@@ -152,7 +152,7 @@
 
 - [x] T038 [P] Update `specs/008-opencode-plugin/prd.md`: update A-4 from "binary subprocess" to "JS/TS wrapper + CLI shell-out"; update M-8 from "manifest file" to "JS/TS wrapper module"; mark Q1/Q2 as resolved with 2026-03-11 answers; update Data Model section (PLUGIN_MANIFEST → PLUGIN_WRAPPER with JS module fields); update Tool/Approach table to show "JS/TS wrapper + CLI shell-out" as selected; add 2026-03-11 decisions to Decision Log (JS wrapper, in-memory dedup, native session IDs, metadata-only sidecar); update M-4 dedup description to note in-memory JS dedup as primary mechanism
 - [x] T039 [P] Update `specs/008-opencode-plugin/ar.md`: update Summary Decision to include JS wrapper layer; update TL;DR to mention two-layer architecture (JS wrapper + Rust library); update Problem Space to note OpenCode plugins are JS/TS modules (not subprocess); add JS Wrapper Plugin component to Component Overview table; update Architecture Diagram to show JS wrapper between OpenCode and CLI; update Data Flow sequences to show JS wrapper → CLI shell-out; mark Q1 as resolved (no manifest, JS plugin); add JS wrapper to Implementation Order (steps 9-10); update M-8 in Driving Requirements from "manifest file" to "JS/TS wrapper module"
-- [x] T040 [P] Update `specs/008-opencode-plugin/research.md`: update R1 from "subprocess-per-event assumed" to "JS wrapper confirmed via OpenCode documentation research 2026-03-11"; update R7 to note OpenCode provides session IDs natively via `input.sessionID` / `event.session_id`; add R9 section documenting JS wrapper dedup architecture (in-memory `Map<string, Set<string>>`, 1024-entry LRU, hash computation in JS, sidecar retains metadata only)
+- [x] T040 [P] Update `specs/008-opencode-plugin/research.md`: update R1 from "subprocess-per-event assumed" to "JS wrapper confirmed via OpenCode documentation research 2026-03-11"; update R7 to note OpenCode provides session IDs natively via `input.sessionID` / `event.session_id`; add R9 section documenting JS wrapper dedup architecture (in-memory `Map<string, Set<string>>`, 1024-entry FIFO, hash computation in JS, sidecar retains metadata only)
 - [x] T041 [P] Update `specs/008-opencode-plugin/data-model.md`: update Plugin Manifest entity → Plugin Wrapper (JS/TS module) with fields (dedupCache, sessionMeta, binaryPath); annotate SidecarState.dedup_hashes as legacy field retained for backward compatibility (primary dedup in JS wrapper per R9); add JS wrapper in-memory state model (SessionMeta type: sessionId, createdAt, observationCount); update Entity Relationships diagram to include Plugin Wrapper; update lifecycle notes to reflect JS wrapper holds dedup state
 - [x] T041b [P] Update `specs/008-opencode-plugin/sec.md`: update One-line Summary to reflect two-layer architecture (JS wrapper + CLI); update Exposure Points table to show JS wrapper in-process and CLI subprocess; update Attack Surface Diagram to show JS wrapper between OpenCode and CLI; update Data Inventory (Plugin Manifest → Plugin Wrapper, dedup hashes → in-memory); update Trust Boundaries to add JS wrapper in-process boundary; update SEC-4 to note sidecar contains metadata only (dedup in JS); add R6 risk for in-process JS code
 
@@ -221,7 +221,7 @@ All hook implementations (T033–T037) depend on Phase 10 completion. Within Pha
 - [x] All shell-out calls wrapped in try/catch — fail-open, never throw (M-5)
 - [x] Dedup check happens in-memory before CLI shell-out — no unnecessary subprocess for duplicates (R9)
 - [x] Session IDs from OpenCode's native `input.sessionID` / `event.session_id` — no UUID generation
-- [x] LRU eviction at 1024 entries per session in dedupCache (M-4)
+- [x] FIFO eviction at 1024 entries per session in dedupCache (M-4, oldest-first)
 - [x] CWD passed from plugin context's `directory` property — not hardcoded
 - [x] Errors logged via `console.warn()` — never surfaced to user (M-5)
 - [x] No memory content logged in JS wrapper (Constitution IX)
@@ -274,7 +274,7 @@ All hook implementations (T033–T037) depend on Phase 10 completion. Within Pha
 | Total tasks | 49 (T001–T048 + T041b) |
 | Completed | 46 (T001–T044, T046, T041b) |
 | Remaining | 3 (T045 manual testing, T047 JS tests post-MVP, T048 SEC-5 code review post-MVP) |
-| Tasks per user story | US1: 2 (T033), US2: 2 (T034), US3: 1 (T035), US4: 1 (T036), US5: 4 (T029–T032), US6: 1 (T037) |
+| Tasks per user story | US1: 1 (T033), US2: 1 (T034), US3: 1 (T035), US4: 1 (T036), US5: 4 (T029–T032), US6: 1 (T037) |
 | Parallel opportunities | Phase 12 (4 spec tasks) fully parallel with Phase 11 code; T043/T044 parallel |
 | Independent test criteria | Each US verifiable via manual OpenCode testing |
 | Suggested MVP scope | Phase 10 + T033 (US1 Chat Hook) |
