@@ -1,47 +1,51 @@
 # Implementation Plan: OpenCode Plugin Adapter
 
-**Branch**: `008-opencode-plugin` | **Date**: 2026-03-03 | **Spec**: [specs/008-opencode-plugin/spec.md](spec.md)
+**Branch**: `008-opencode-plugin` | **Date**: 2026-03-11 | **Spec**: specs/008-opencode-plugin/spec.md
 **Input**: Feature specification from `/specs/008-opencode-plugin/spec.md`
 
 ## Summary
 
-Implement an OpenCode plugin adapter as a library crate (`crates/opencode`) with handler modules for chat hooks (context injection), tool hooks (observation capture with deduplication), a native mind tool (5 modes), and session lifecycle management. The existing `crates/cli` binary gains an `opencode` subcommand group that reads JSON from stdin and writes JSON to stdout. Session state (dedup cache) persists via a file-backed sidecar (`.opencode/session-<id>.json`). All errors fail-open with WARN-level tracing to stderr.
+The OpenCode plugin adapter integrates rusty-brain's persistent memory system with the OpenCode AI coding editor. The Rust implementation (crate `opencode` + CLI subcommands) is **complete** — all handlers, types, sidecar management, and 70+ tests are production-ready.
 
-**Architecture**: Option 1 from AR — Library + CLI Subcommands (single binary, library/binary split for testability).
+The remaining work from the 2026-03-11 clarification session is:
+
+1. **JS/TS wrapper plugin** — a thin TypeScript module that bridges OpenCode's in-process plugin system to the `rusty-brain` CLI binary via shell-out. This is a new deliverable discovered when researching OpenCode's actual plugin protocol.
+2. **Spec artifact updates** — PRD and AR still reference the old subprocess+manifest model and must be aligned with the JS wrapper pattern.
+3. **Dedup architecture adjustment** — FR-009 now specifies in-memory dedup in the JS wrapper (not sidecar). The Rust sidecar module retains session metadata only. Existing Rust code supports both patterns; the sidecar `dedup_hashes` field remains for backward compatibility but is no longer the primary dedup mechanism.
 
 ## Technical Context
 
-**Language/Version**: Rust stable, edition 2024, MSRV 1.85.0
-**Primary Dependencies**: Workspace crates (`core`, `platforms`, `compression`, `types`), `serde`, `serde_json`, `tracing`, `chrono`
-**Storage**: `.agent-brain/mind.mv2` (via `crates/core` Mind API), `.opencode/session-<id>.json` (sidecar files on local filesystem)
-**Testing**: `cargo test` (unit + integration); `cargo clippy -- -D warnings`; `cargo fmt --check`
-**Target Platform**: Local CLI (macOS, Linux) — subprocess invoked by OpenCode editor
-**Project Type**: Rust workspace — library crate + CLI binary extension
-**Performance Goals**: Chat hook context injection <200ms p95, Tool observation capture <100ms p95 (including sidecar I/O)
-**Constraints**: No new external crates (Constitution XIII), stdin/stdout JSON protocol with stderr for tracing, fail-open on all errors (M-5), no `deny_unknown_fields` on input types (M-7), no memory content logged at INFO+ (Constitution IX)
-**Scale/Scope**: Single-user local tool, 1024-entry bounded LRU dedup cache, session-scoped sidecar files with 24h orphan TTL
+**Language/Version**: Rust stable, edition 2024, MSRV 1.85.0 (Rust crate) + TypeScript (JS wrapper plugin)
+**Primary Dependencies**: Workspace crates (`core`, `platforms`, `compression`, `types`), `serde`, `serde_json`, `tracing`, `chrono`, `tempfile`, `clap 4`. JS wrapper: `@opencode-ai/plugin` (TypeScript types).
+**Storage**: `.agent-brain/mind.mv2` (via `crates/core` Mind API), `<project-root>/.opencode/session-<id>.json` (sidecar, metadata only)
+**Testing**: `cargo test` (Rust), manual verification for JS wrapper (OpenCode loads plugin successfully)
+**Target Platform**: macOS/Linux (CLI binary), OpenCode editor (JS wrapper)
+**Project Type**: Workspace crate + JS/TS plugin module
+**Performance Goals**: Chat hook <200ms, tool hook <100ms handler-only (<750ms end-to-end incl. Mind::open())
+**Constraints**: Constitution XIII (no new Rust crates without justification), fail-open on all error paths, no memory content logged at INFO+
+**Scale/Scope**: Single-user local tool, 1024-entry dedup cache, session-scoped state
 
 ## Constitution Check
 
 *GATE: Must pass before Phase 0 research. Re-check after Phase 1 design.*
 
-| # | Principle | Status | Evidence |
-|---|-----------|--------|----------|
-| I | Crate-First Architecture | PASS | Uses existing `crates/opencode` scaffold; extends existing `crates/cli` binary. No new crates created. |
-| II | Rust-First Implementation | PASS | Stable Rust only; no `unsafe` code. memvid isolated behind `crates/core` Mind API. |
-| III | Agent-Friendly Interface Design | PASS | JSON stdin/stdout protocol; no interactive prompts; machine-readable errors with stable codes. |
-| IV | Contract-First Development | PASS | Handler function signatures, `MindToolInput`/`MindToolOutput` types, and sidecar state schema defined before implementation (see `contracts/`). |
-| V | Test-First Development | PASS | Tests authored before implementation; test strategy covers sidecar (95%), handlers (90%), fail-open (100%). Non-negotiable. |
-| VI | Complete Requirement Delivery | PASS | All M-1..M-8 Must Have requirements have acceptance criteria (AC-1..AC-18) and will have executable tasks. |
-| VII | Memory Integrity and Data Safety | PASS | Atomic writes (temp + rename) for sidecar files; `Mind::with_lock` for .mv2 cross-process locking; corrupted sidecar detected and recreated. |
-| VIII | Performance and Scope Discipline | PASS | Measurable targets: chat hook <200ms, tool hook <100ms. Integration tests with timer assertions. |
-| IX | Security-First Design | PASS | SEC-2..SEC-12 mapped from sec.md. No memory content logged at INFO+. Local-only, no network. Sidecar files 0600 permissions. |
-| X | Error Handling Standards | PASS | Fail-open wrapper returns valid JSON on any error/panic; errors include stable codes from `RustyBrainError`; WARN traces to stderr. |
-| XI | Observability and Debuggability | PASS | `tracing::warn!` for all fail-open errors; no silent failures. `--verbose` / `RUSTY_BRAIN_DEBUG=1` for DEBUG level is deferred (PRD C-2, Could Have). |
-| XII | Simplicity and Pragmatism | PASS | Extends existing CLI patterns (clap, tracing, JSON output); Vec-based LRU instead of external `lru` crate; 5 focused handler modules. |
-| XIII | Dependency Policy | PASS | No new external crates. All dependencies (`serde`, `serde_json`, `tracing`, `chrono`, `tempfile`) already in workspace. |
+| Principle | Status | Evidence |
+|-----------|--------|----------|
+| I. Crate-First | PASS | All Rust code in existing `crates/opencode` + `crates/cli` |
+| II. Rust-First | PASS | Stable Rust only; no `unsafe`; memvid isolated behind Mind API |
+| III. Agent-Friendly | PASS | JSON stdin/stdout, no interactive prompts, structured errors |
+| IV. Contract-First | PASS | Contracts defined in `specs/008-opencode-plugin/contracts/` |
+| V. Test-First | DEVIATION | 70+ Rust tests pass; JS wrapper has manual verification only (T047 targets automated tests pre-1.0) |
+| VI. Complete Requirement Delivery | PASS | All Must-Have requirements covered by existing code + planned JS wrapper |
+| VII. Memory Integrity | PASS | Atomic sidecar writes (temp+rename); Mind::with_lock for .mv2 |
+| VIII. Performance Discipline | PASS | Latency targets in integration tests (perf_test.rs) |
+| IX. Security-First | PASS | No memory content at INFO+; 0600 file permissions; local-only |
+| X. Error Handling | PASS | Stable error codes in types crate; machine-parseable errors |
+| XI. Observability | DEVIATION | WARN traces on all fail-open paths; `--verbose`/`--debug` deferred (C-2, first post-MVP enhancement) |
+| XII. Simplicity | PASS | Vec-based LRU, no external lru crate, single binary |
+| XIII. Dependency Policy | PASS | No new Rust crates; JS wrapper uses `@opencode-ai/plugin` (TypeScript only) |
 
-**Gate Result**: ALL PASS — no violations to justify. Proceed to Phase 0.
+**Gate Result**: PASS with 2 accepted deviations (V: JS wrapper tests deferred to T047; XI: verbose flag deferred to C-2).
 
 ## Project Structure
 
@@ -49,140 +53,133 @@ Implement an OpenCode plugin adapter as a library crate (`crates/opencode`) with
 
 ```text
 specs/008-opencode-plugin/
-├── spec.md              # Feature specification (existing)
-├── prd.md               # Product requirements document (existing)
-├── ar.md                # Architecture review (existing)
-├── sec.md               # Security review (existing)
-├── plan.md              # This file (/speckit.plan command output)
-├── research.md          # Phase 0 output
-├── data-model.md        # Phase 1 output
-├── quickstart.md        # Phase 1 output
-├── contracts/           # Phase 1 output
-│   ├── handler_api.rs   # Public handler function signatures
-│   ├── types.rs         # MindToolInput, MindToolOutput, SidecarState
-│   └── sidecar_api.rs   # Sidecar module public API
-└── tasks.md             # Phase 2 output (/speckit.tasks command)
+├── plan.md              # This file
+├── spec.md              # Feature spec with 10 clarifications
+├── prd.md               # Product requirements (updated 2026-03-11)
+├── ar.md                # Architecture review (updated 2026-03-11)
+├── sec.md               # Security review (updated 2026-03-11)
+├── research.md          # Phase 0 research (updated 2026-03-11)
+├── data-model.md        # Data model (updated 2026-03-11)
+├── quickstart.md        # Build/test quickstart
+├── contracts/           # API contracts (Rust)
+│   ├── handler_api.rs
+│   ├── sidecar_api.rs
+│   └── types.rs
+├── checklists/
+└── tasks.md             # Implementation tasks (generated by /speckit.tasks)
 ```
 
 ### Source Code (repository root)
 
 ```text
-crates/opencode/
-├── Cargo.toml                    # Dependencies: core, types, platforms, compression, serde, serde_json, tracing, chrono
-├── src/
-│   ├── lib.rs                    # Public API re-exports, fail-open wrapper utility
-│   ├── types.rs                  # MindToolInput, MindToolOutput (OpenCode-specific types)
-│   ├── sidecar.rs                # SidecarState, load/save (atomic), LRU hash management, stale cleanup
-│   ├── chat_hook.rs              # handle_chat_hook — context injection via Mind::get_context
-│   ├── tool_hook.rs              # handle_tool_hook — observation capture with dedup via sidecar
-│   ├── mind_tool.rs              # handle_mind_tool — mode dispatch to Mind search/ask/timeline/stats/remember
-│   └── session_cleanup.rs        # handle_session_cleanup — summary generation, sidecar deletion
-└── tests/
-    ├── sidecar_test.rs           # Load/save, LRU eviction, hash, stale cleanup, atomic writes, corrupt file
-    ├── chat_hook_test.rs         # Context injection, empty memory, error paths
-    ├── tool_hook_test.rs         # Observation capture, dedup, compression, sidecar update
-    ├── mind_tool_test.rs         # All 5 modes, invalid mode, empty results
-    ├── session_cleanup_test.rs   # Summary generation, sidecar deletion, empty session
-    └── failopen_test.rs          # Error recovery, panic recovery, valid JSON guaranteed
+crates/opencode/src/         # Rust library (COMPLETE)
+├── lib.rs                   # Fail-open wrappers
+├── types.rs                 # MindToolInput/Output, SidecarState
+├── bootstrap.rs             # Memory path resolution
+├── chat_hook.rs             # Context injection (US1)
+├── tool_hook.rs             # Observation capture (US2)
+├── mind_tool.rs             # 5-mode handler (US3)
+├── sidecar.rs               # Session state persistence
+└── session_cleanup.rs       # Session finalization (US4)
 
-crates/cli/
-├── Cargo.toml                    # Add dependency: opencode = { path = "../opencode" }
-├── src/
-│   ├── main.rs                   # Extended: add opencode subcommand dispatch
-│   ├── args.rs                   # Extended: add Opencode variant to Command enum
-│   ├── opencode_cmd.rs            # NEW: OpenCode subcommand handlers (stdin/stdout I/O, fail-open catch-all)
-│   └── commands.rs               # Existing (unchanged)
+crates/opencode/tests/       # Rust tests (COMPLETE, 70+ tests)
+├── chat_hook_test.rs
+├── tool_hook_test.rs
+├── mind_tool_test.rs
+├── sidecar_test.rs
+├── session_cleanup_test.rs
+├── env_compat_test.rs
+├── failopen_test.rs
+├── logging_test.rs
+├── perf_test.rs
+└── pipeline_integration_test.rs
 
-# Static file (location TBD by Spike-1)
-plugin-manifest.json              # OpenCode plugin manifest for discovery/registration
+crates/cli/src/              # CLI binary (COMPLETE)
+├── main.rs                  # Platform detection + dispatch
+├── args.rs                  # Clap subcommand definitions
+└── opencode_cmd.rs          # OpenCode stdin/stdout I/O
+
+plugin/                      # JS/TS wrapper (NEW — to be created)
+├── rusty-brain.ts           # OpenCode plugin module
+├── package.json             # Dependencies (@opencode-ai/plugin)
+└── tsconfig.json            # TypeScript config
 ```
 
-**Structure Decision**: Follows AR Option 1 (Library + CLI Subcommands). The `crates/opencode` library contains pure handler logic accepting parsed structs and returning output structs — no stdin/stdout I/O. The `crates/cli` binary handles all I/O and dispatches to the library. This enables comprehensive unit testing of handler logic without I/O mocking.
+**Structure Decision**: Rust code stays in existing workspace crates. JS/TS wrapper lives in a new top-level `plugin/` directory (not a Rust crate). This keeps the wrapper separate from the Rust workspace while making it easy to copy into `.opencode/plugins/` or publish to npm.
 
 ## Complexity Tracking
 
-No constitution violations to justify. All implementation choices are the minimum needed for PRD requirements:
+No constitution violations to justify.
 
-- 5 handler modules map 1:1 to PRD capabilities (M-1, M-2, M-3, M-4/S-2, S-1)
-- Library/binary split is the minimum for testability (Constitution V)
-- Sidecar LRU + orphan cleanup is the minimum for PRD M-4 + S-2
-- Fail-open wrapper is the minimum for PRD M-5
+## Remaining Work
 
-## Key Design Decisions (from AR)
+### Phase A: JS/TS Wrapper Plugin (NEW)
 
-| Decision | Rationale | AR Reference |
-|----------|-----------|--------------|
-| Library + CLI subcommands (not dedicated binary) | Single binary, reuses CLI patterns, same testability | Option 1 selected |
-| `MindToolInput`/`MindToolOutput` in `crates/opencode` (not `crates/types`) | OpenCode-specific types; don't pollute shared types crate | Technical Constraints |
-| Vec-based LRU (not `lru` crate) | Trivial at n=1024; avoids new dependency | Anti-patterns |
-| `system_message` field for context injection | `HookOutput.system_message` carries formatted memory context; `hook_specific_output` carries structured `InjectedContext` JSON | Component Overview |
-| `Mind::open()` per invocation (not `get_mind()` singleton) | Each subprocess invocation is independent | Implementation Guardrails |
-| Atomic writes (temp + rename) for sidecar | Prevents corruption on crash; Constitution VII | Key Algorithms |
-| DefaultHasher for dedup hashes | Stable within process; sufficient for session-scoped dedup | Key Algorithms |
+The thin TypeScript wrapper that bridges OpenCode's in-process plugin system to the Rust CLI.
 
-## Implementation Guardrails (from AR)
+**Deliverables**:
+- `plugin/rusty-brain.ts` — Main plugin module
+- `plugin/package.json` — npm package with `@opencode-ai/plugin` dependency
+- `plugin/tsconfig.json` — TypeScript configuration
 
-> These are non-negotiable constraints for the implementation phase:
+**JS Wrapper Responsibilities**:
+1. **Event routing** — Map OpenCode hooks to CLI subcommands:
+   - `experimental.chat.system.transform` → `rusty-brain opencode chat-hook` (stdin: serialized HookInput)
+   - `tool.execute.after` → `rusty-brain opencode tool-hook` (stdin: serialized HookInput)
+   - `event` (`session.created`) → `rusty-brain opencode session-start` (orphan cleanup)
+   - `event` (`session.deleted`) → `rusty-brain opencode session-cleanup`
+2. **In-memory dedup** — `Map<string, Set<string>>` keyed by sessionId; compute hash of tool_name+summary; skip CLI call on duplicate
+3. **Custom mind tool** — Register via `tool()` from `@opencode-ai/plugin`; dispatch to `rusty-brain opencode mind` with JSON stdin
+4. **Session metadata tracking** — Track observation count per session for session cleanup summary
+5. **Fail-open** — All shell-out calls wrapped in try/catch; errors logged via `console.warn()`, never thrown
 
-- [ ] **DO NOT** use `deny_unknown_fields` on any input struct (M-7 forward compatibility)
-- [ ] **DO NOT** use `get_mind()` singleton — create `Mind::open(config)` per invocation
-- [ ] **DO NOT** log memory contents at INFO level or above (Constitution IX)
-- [ ] **DO NOT** add interactive prompts or `eprintln!` in library code (Constitution III)
-- [ ] **DO NOT** add new external crates without explicit justification (Constitution XIII)
-- [ ] **DO NOT** read/write stdin/stdout in `crates/opencode` — I/O belongs in `crates/cli`
-- [ ] **MUST** wrap all handler entry points in fail-open catch-all (M-5)
-- [ ] **MUST** use atomic writes (temp + rename) for sidecar updates (Constitution VII)
-- [ ] **MUST** use `resolve_memory_path(cwd, "opencode", false)` for LegacyFirst (M-6)
-- [ ] **MUST** emit errors via `tracing::warn!` to stderr (M-5, Constitution XI)
-- [ ] **MUST** write tests before implementation (Constitution V, non-negotiable)
-- [ ] **MUST** create sidecar files with 0600 permissions (SEC-2)
-- [ ] **MUST** validate mind tool mode against whitelist (SEC-8)
+**Key Design Decisions**:
+- Dedup hash computed in JS (same algorithm: tool_name + summary → hash) — avoids subprocess overhead for duplicates
+- Session ID from OpenCode's native `input.sessionID` / `event.session_id`
+- Binary path resolution: check `PATH` for `rusty-brain`, fall back to common install locations
+- CWD from plugin context's `directory` property
+- Shell execution: use Node.js `execFile` from `child_process` exclusively (never `exec`). OpenCode's `$` (Bun shell) API was considered but rejected — `execFile` is simpler, safer, and portable.
 
-## Security Requirements (from sec.md)
+**Package Name Note**: The wrapper depends on `@opencode-ai/plugin` for TypeScript types. Verify actual package name from OpenCode documentation before implementation — if different, update `plugin/package.json` accordingly. Use context7 MCP or OpenCode docs to confirm the exact npm package name as a first step in Phase 10.
 
-| SEC ID | Requirement | Verification |
-|--------|-------------|--------------|
-| SEC-2 | Sidecar files created with 0600 permissions | Unit test |
-| SEC-3 | No memory content logged at INFO+ | Unit test + code review |
-| SEC-4 | Sidecar contains only dedup hashes, not raw content | Unit test |
-| SEC-5 | No API keys/tokens/secrets stored or logged | Code review |
-| SEC-6 | All stdin JSON validated via serde typed deserialization | Unit test |
-| SEC-7 | No `deny_unknown_fields`; unknown fields don't influence logic | Unit test |
-| SEC-8 | Mind tool mode validated against fixed whitelist | Unit test |
-| SEC-9 | File paths validated via `resolve_memory_path` (no traversal) | Already enforced by platforms crate |
-| SEC-10 | Fail-open emits WARN for all suppressed errors | Integration test |
-| SEC-11 | Sidecar atomic writes via temp + rename | Unit test |
-| SEC-12 | Orphan cleanup only deletes `session-*.json` in `.opencode/` | Unit test |
+**Constitution Compliance Notes**:
+- Constitution XI (verbose flag): `--verbose`/`--debug` deferred as Could-Have (C-2). Rust CLI has WARN-level tracing by default. This is a **known constitution deviation** — XI says diagnostic output "MUST be available" but the Rust CLI already emits WARN-level tracing to stderr by default. The gap is only the absence of a user-togglable verbose/debug mode. **Deviation accepted**: WARN-level tracing satisfies the spirit of XI for MVP; C-2 is prioritized as the first post-MVP enhancement. `RUSTY_BRAIN_DEBUG=1` env var is the planned mechanism.
+- Constitution V (test-first for JS): The JS wrapper is intentionally thin (event routing + dedup); automated tests are not practical without an OpenCode test harness. Manual verification in T045 is the accepted approach. This is a **known constitution deviation** — V says tests are "non-negotiable." T047 targets automated JS unit tests for `computeHash`, `isDuplicate`, `resolveBinaryPath`, and `shellOut` error paths. **Timeline**: Must be completed before 1.0 release or merge to main, whichever comes first.
 
-## Suggested Implementation Order (from AR)
+### Phase B: Spec Artifact Updates
 
-1. **Sidecar module** — SidecarState, load/save atomic, LRU hash, stale cleanup, dedup hash
-2. **Types** — MindToolInput, MindToolOutput
-3. **Chat hook handler** — context injection via Mind::get_context
-4. **Tool hook handler** — observation capture with dedup via sidecar
-5. **Mind tool handler** — mode dispatch to Mind APIs
-6. **Session cleanup handler** — summary generation, sidecar deletion
-7. **Fail-open wrapper** — `handle_with_failopen` utility in lib.rs
-8. **CLI subcommands** — clap subcommand definitions, stdin/stdout I/O, handler dispatch
-9. **Plugin manifest** — static JSON file for OpenCode discovery
+Update PRD and AR to align with the JS wrapper pattern discovered in clarification:
 
-## Testing Strategy
+1. **prd.md** updates:
+   - Assumption A-4: Update from "binary subprocess" to "JS/TS wrapper + CLI shell-out"
+   - M-8: Update from "manifest file" to "JS/TS wrapper module"
+   - Open Questions Q1/Q2: Mark as resolved
+   - Data Model: Update PLUGIN_MANIFEST → PLUGIN_WRAPPER
+   - Tool/Approach: Add JS wrapper option as selected
+   - Decision Log: Add 2026-03-11 decisions
 
-| Layer | Test Type | Coverage | Key Scenarios |
-|-------|-----------|----------|---------------|
-| Sidecar | Unit | 95% | Load/save roundtrip, LRU eviction at boundary (1024), hash computation determinism, stale cleanup (>24h deleted, <24h preserved), atomic write survives concurrent access, corrupt file recovery |
-| Chat hook | Unit + Integration | 90% | Context injection with known memory, empty/new memory file, error path fail-open, topic-relevant query |
-| Tool hook | Unit + Integration | 90% | New observation stored, duplicate detected and skipped, large output compressed, sidecar updated, error path fail-open |
-| Mind tool | Unit | 90% | All 5 modes with known data, invalid mode returns error with valid modes list, empty results |
-| Session cleanup | Unit + Integration | 85% | Summary stored with observation count, sidecar deleted, empty session handled, error path fail-open |
-| Fail-open | Unit | 100% | Error → valid JSON, panic → valid JSON, WARN trace emitted for both |
-| CLI integration | Integration | Key paths | stdin/stdout roundtrip for each subcommand, invalid JSON input handled |
+2. **ar.md** updates:
+   - Summary/TL;DR: Add JS wrapper layer to architecture
+   - Architecture Diagram: Add JS wrapper between OpenCode and CLI
+   - Problem Space: Note that plugin protocol is JS/TS, not subprocess
+   - Component Overview: Add JS wrapper component
+   - Data Flow: Update sequence diagrams to show JS wrapper → CLI
+   - Open Questions: Mark Q1 as resolved
+   - Implementation Guidance: Add JS wrapper to suggested order
 
-## Constitution XI: Observability Note
+3. **research.md** updates:
+   - R1: Update from "subprocess-per-event assumed" to "JS wrapper confirmed"
+   - R7: Update with confirmed session ID from OpenCode
+   - Add R9: JS wrapper dedup architecture
 
-WARN-level tracing to stderr satisfies the core diagnostic output requirement (no silent failures). Explicit `--verbose` / `RUSTY_BRAIN_DEBUG=1` flags are deferred to PRD C-2 (Could Have) and should be added post-MVP. The spirit of Constitution XI is met: all fail-open errors emit WARN traces, and `tracing-subscriber` is available as a dev-dep for test verification.
+4. **data-model.md** updates:
+   - Plugin Manifest → Plugin Wrapper (JS/TS module structure)
+   - SidecarState: Remove dedup_hashes field (now in-memory JS)
+   - Add JS wrapper state model (in-memory Maps)
 
-## Open Questions (Spike-Level, Not Blocking)
+### Phase C: Verification
 
-- **Q1**: OpenCode's exact plugin manifest format (PRD Spike-1)
-- **Q2**: Does OpenCode pass session ID or must the plugin generate one? (Design handles both)
+1. Run `cargo test --workspace` — confirm all existing tests pass
+2. Run `cargo clippy --workspace -- -D warnings` — no warnings
+3. Run `cargo fmt --check` — formatting compliant
+4. Manual: Place JS wrapper in `.opencode/plugins/`, verify OpenCode loads it

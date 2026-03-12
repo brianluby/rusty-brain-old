@@ -1,6 +1,6 @@
 # Data Model: OpenCode Plugin Adapter
 
-**Feature**: 008-opencode-plugin | **Date**: 2026-03-03
+**Feature**: 008-opencode-plugin | **Date**: 2026-03-03 | **Updated**: 2026-03-11
 
 ---
 
@@ -31,7 +31,8 @@ The structured output from the native mind tool, written as JSON to stdout.
 |-------|------|----------|-------------|
 | success | bool | Yes | Whether the operation completed successfully |
 | data | Option\<serde_json::Value\> | No | Mode-specific result data (see mode schemas below) |
-| error | Option\<String\> | No | Machine-readable error message (present when success=false) |
+| error_code | Option\<String\> | No | Stable machine-parseable error code (e.g. `"E_INPUT_INVALID_FORMAT"`). Present when success=false. Callers should branch on this field rather than parsing `error`. |
+| error | Option\<String\> | No | Human-readable error message (present when success=false) |
 
 **Mode-Specific `data` Schemas**:
 
@@ -53,11 +54,12 @@ Session-scoped state persisted as a JSON sidecar file (`.opencode/session-<id>.j
 | created_at | DateTime\<Utc\> | Yes | When the session started | ISO 8601 format |
 | last_updated | DateTime\<Utc\> | Yes | Last modification timestamp | ISO 8601 format; updated on every write |
 | observation_count | u32 | Yes | Number of observations stored in this session | Incremented on each new (non-duplicate) observation |
-| dedup_hashes | Vec\<String\> | Yes | LRU-bounded dedup cache (max 1024) | Each entry is a 16-char hex string from DefaultHasher |
+| dedup_hashes | Vec\<String\> | Yes | Legacy field — retained for backward compatibility but no longer the primary dedup mechanism (dedup is now in-memory in JS wrapper per R9). May be empty in new sessions. | Each entry is a 16-char hex string from Rust DefaultHasher. Note: JS wrapper uses FNV-1a (8-char hex) — hash algorithms are intentionally independent since dedup is purely in JS. |
 
 **Lifecycle**:
-- Created on first tool hook invocation in a session
-- Updated on each tool hook invocation (observation stored or dedup check performed)
+- Created on first tool hook invocation in a session (by Rust CLI)
+- Updated with session metadata (observation_count, last_updated) on each new observation
+- Dedup hashes field retained for backward compat but primary dedup is in JS wrapper (R9)
 - Deleted on session cleanup (S-1)
 - Orphaned files cleaned up after 24 hours (S-2)
 
@@ -67,19 +69,27 @@ Session-scoped state persisted as a JSON sidecar file (`.opencode/session-<id>.j
 
 ---
 
-### Plugin Manifest
+### Plugin Wrapper (JS/TS Module)
 
-Static configuration file for OpenCode plugin discovery (M-8).
+TypeScript module for OpenCode plugin discovery (M-8, FR-012). Replaces the originally assumed static manifest file.
 
-| Field | Type | Required | Description |
-|-------|------|----------|-------------|
-| name | String | Yes | Plugin identifier: `"rusty-brain"` |
-| version | String | Yes | Plugin version (matches crate version) |
-| description | String | Yes | Human-readable description |
-| binary_path | String | Yes | Path to the `rusty-brain` binary |
-| capabilities | Vec\<String\> | Yes | Declared capabilities: `["chat_hook", "tool_hook", "mind_tool"]` |
+| Field | Type | Scope | Description |
+|-------|------|-------|-------------|
+| dedupCache | `Map<string, Set<string>>` | In-memory | Session-keyed dedup hash sets (max 1024 entries per session) |
+| sessionMeta | `Map<string, SessionMeta>` | In-memory | Session metadata (observation count, timestamps) for cleanup |
+| binaryPath | string | Config | Resolved path to `rusty-brain` CLI binary |
 
-**Note**: Exact format depends on OpenCode's plugin protocol (PRD Spike-1). This schema represents the minimum information needed. Additional fields (command templates, event subscriptions) may be required.
+**SessionMeta** (in-memory, per session):
+
+| Field | Type | Description |
+|-------|------|-------------|
+| sessionId | string | From OpenCode's `input.sessionID` |
+| createdAt | Date | Session start time |
+| observationCount | number | Incremented on each non-duplicate tool hook |
+
+**Discovery**: Plugin file placed in `.opencode/plugins/rusty-brain.ts` (project-level) or `~/.config/opencode/plugins/` (global), or distributed via npm.
+
+**Lifecycle**: Created when OpenCode loads plugins (startup); state cleared per-session via `session.created`/`session.deleted` events.
 
 ---
 
@@ -88,10 +98,10 @@ Static configuration file for OpenCode plugin discovery (M-8).
 ```mermaid
 erDiagram
     HOOK_INPUT ||--|| HOOK_OUTPUT : "produces"
-    HOOK_INPUT ||--o| SIDECAR_STATE : "reads/updates (tool hook)"
+    HOOK_INPUT ||--o| SIDECAR_STATE : "reads/updates metadata (tool hook)"
     MIND_TOOL_INPUT ||--|| MIND_TOOL_OUTPUT : "produces"
-    SIDECAR_STATE ||--o{ DEDUP_HASH : "contains (max 1024)"
-    PLUGIN_MANIFEST ||--o{ CAPABILITY : "declares"
+    PLUGIN_WRAPPER ||--o{ DEDUP_HASH : "holds in-memory (max 1024 per session)"
+    PLUGIN_WRAPPER ||--o| SIDECAR_STATE : "writes metadata for cleanup"
 
     HOOK_INPUT {
         string session_id PK
@@ -117,10 +127,7 @@ erDiagram
         datetime created_at
         datetime last_updated
         u32 observation_count
-    }
-
-    DEDUP_HASH {
-        string hash "16-char hex"
+        list dedup_hashes "Legacy - primary dedup in JS wrapper R9"
     }
 
     MIND_TOOL_INPUT {
@@ -133,18 +140,18 @@ erDiagram
     MIND_TOOL_OUTPUT {
         bool success
         json data "optional, mode-specific"
-        string error "optional"
+        string error_code "optional, stable machine-parseable code"
+        string error "optional, human-readable"
     }
 
-    PLUGIN_MANIFEST {
-        string name
-        string version
-        string description
-        string binary_path
+    PLUGIN_WRAPPER {
+        string binaryPath "Resolved path to rusty-brain CLI"
+        map dedupCache "Map sessionId to Set of hashes - in-memory"
+        map sessionMeta "Map sessionId to SessionMeta - in-memory"
     }
 
-    CAPABILITY {
-        string name "chat_hook|tool_hook|mind_tool"
+    DEDUP_HASH {
+        string hash "16-char hex, held in-memory by JS wrapper"
     }
 ```
 

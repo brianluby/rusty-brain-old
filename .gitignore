@@ -24,5 +24,9 @@ Thumbs.db
 .rusty-brain/
 .agent-brain/
 
+# Node.js (plugin/)
+node_modules/
+dist/
+
 # Logs
 *.log

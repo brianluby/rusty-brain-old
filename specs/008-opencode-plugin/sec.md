@@ -2,8 +2,8 @@
 
 > **Document Type:** Security Review (Lightweight)
 > **Audience:** LLM agents, human reviewers
-> **Status:** Draft
-> **Last Updated:** 2026-03-03 <!-- @auto -->
+> **Status:** Implemented
+> **Last Updated:** 2026-03-11 <!-- @auto -->
 > **Reviewer:** brianluby <!-- @human-required -->
 > **Risk Level:** Low <!-- @human-required -->
 
@@ -63,7 +63,7 @@ This is a **lightweight security review** intended to catch obvious security con
 
 ### One-line Summary :red_circle: `@human-required`
 
-> A local-only CLI plugin that reads/writes project memory files (`.mv2`) and session state files (`.json`) from the local filesystem, invoked as a subprocess by OpenCode with JSON stdin/stdout protocol — no network exposure, no authentication, no multi-user access.
+> A local-only plugin with two layers: (1) a JS/TS wrapper loaded in-process by OpenCode that handles event routing, in-memory dedup, and custom tool registration; (2) Rust CLI binary invoked via shell-out for memory operations (read/write `.mv2` files, session metadata `.json`). No network exposure, no authentication, no multi-user access.
 
 ### Risk Assessment :red_circle: `@human-required`
 
@@ -78,21 +78,26 @@ This is a **lightweight security review** intended to catch obvious security con
 
 | Exposure Type | Details | Authentication | Authorization | Notes |
 |---------------|---------|----------------|---------------|-------|
-| Local Process stdin | JSON input from OpenCode parent process | No — trusted parent process | No — local user context | Input validated via serde deserialization; unknown fields ignored (M-7) |
-| Local Process stdout | JSON output to OpenCode parent process | No | No | Output is structured JSON; no raw memory content at INFO level |
-| Local Process stderr | Tracing diagnostics at WARN level | No | No | May contain error context; must not contain memory content |
+| JS Wrapper (in-process) | JS/TS module loaded in OpenCode's process; handles event routing and in-memory dedup | No — trusted host process | No — local user context | Wrapper code runs with same permissions as OpenCode; dedup state in-memory only |
+| CLI subprocess stdin | JSON input from JS wrapper via shell-out | No — trusted parent process | No — local user context | Input validated via serde deserialization; unknown fields ignored (M-7) |
+| CLI subprocess stdout | JSON output to JS wrapper | No | No | Output is structured JSON; no raw memory content at INFO level |
+| CLI subprocess stderr | Tracing diagnostics at WARN level | No | No | May contain error context; must not contain memory content |
 | Filesystem Read | `.agent-brain/mind.mv2` memory file | No — filesystem permissions | OS-level file permissions | Shared across platforms (Claude Code, OpenCode) |
 | Filesystem Write | `.agent-brain/mind.mv2` memory file | No — filesystem permissions | OS-level file permissions | Atomic writes via `Mind::with_lock` |
-| Filesystem Read/Write | `.opencode/session-<id>.json` sidecar files | No — filesystem permissions | OS-level file permissions | Contains dedup hashes only, not raw content |
+| Filesystem Read/Write | `.opencode/session-<id>.json` sidecar files | No — filesystem permissions | OS-level file permissions | Contains session metadata only (observation count, timestamps); dedup hashes held in-memory by JS wrapper |
 
 ### Attack Surface Diagram :green_circle: `@llm-autonomous`
 
 ```mermaid
 flowchart LR
     subgraph "Local Machine (Single User)"
-        OC[OpenCode Editor Process]
+        subgraph "OpenCode Process (in-process)"
+            OC[OpenCode Editor]
+            JSWrap[JS/TS Wrapper Plugin]
+            JSMem["In-Memory State (dedup, session meta)"]
+        end
         subgraph "Trust Boundary: Process Invocation"
-            Plugin[rusty-brain CLI subprocess]
+            CLI[rusty-brain CLI subprocess]
         end
         subgraph "Trust Boundary: Filesystem"
             MV2[(.agent-brain/mind.mv2)]
@@ -100,11 +105,13 @@ flowchart LR
         end
     end
 
-    OC -->|"stdin: JSON (trusted)"| Plugin
-    Plugin -->|"stdout: JSON"| OC
-    Plugin -->|"stderr: tracing"| OC
-    Plugin -->|"read/write"| MV2
-    Plugin -->|"read/write"| Sidecar
+    OC -->|"hooks/events"| JSWrap
+    JSWrap -->|"in-memory"| JSMem
+    JSWrap -->|"stdin: JSON (shell-out)"| CLI
+    CLI -->|"stdout: JSON"| JSWrap
+    CLI -->|"stderr: tracing"| JSWrap
+    CLI -->|"read/write"| MV2
+    CLI -->|"read/write"| Sidecar
 ```
 
 ### Exposure Checklist :green_circle: `@llm-autonomous`
@@ -127,15 +134,16 @@ Quick validation of common exposure risks:
 
 | Data Element | PRD Entity | Classification | Source | Destination | Retention | Encrypted Rest | Encrypted Transit | Residency |
 |--------------|------------|----------------|--------|-------------|-----------|----------------|-------------------|-----------|
-| Plugin manifest | PLUGIN_MANIFEST | Public | Static file | OpenCode registry | Permanent | No | N/A (local file) | Local |
-| Hook input JSON | HOOK_INPUT | Internal | OpenCode (stdin) | Plugin process memory | Transient (process lifetime) | No | N/A (pipe) | Local |
-| Hook output JSON | HOOK_OUTPUT | Internal | Plugin process | OpenCode (stdout) | Transient (process lifetime) | No | N/A (pipe) | Local |
+| Plugin wrapper (JS module) | PLUGIN_WRAPPER | Public | JS/TS file in `.opencode/plugins/` | OpenCode in-process | Permanent | No | N/A (local file) | Local |
+| In-memory dedup state | PLUGIN_WRAPPER.dedupCache | Internal | JS wrapper runtime | In-memory (OpenCode process) | Session lifetime | No | N/A (in-process) | Local |
+| Hook input JSON | HOOK_INPUT | Internal | JS wrapper (stdin to CLI) | CLI process memory | Transient (process lifetime) | No | N/A (pipe) | Local |
+| Hook output JSON | HOOK_OUTPUT | Internal | CLI process | JS wrapper (stdout from CLI) | Transient (process lifetime) | No | N/A (pipe) | Local |
 | Injected context | HOOK_OUTPUT.injected_context | Confidential | Memory file (.mv2) | OpenCode conversation context | Transient | No | N/A (pipe) | Local |
 | Tool execution data | HOOK_INPUT.tool_response | Confidential | OpenCode agent | Plugin process, then compressed into .mv2 | Persistent (in .mv2) | No | N/A (pipe) | Local |
 | Mind tool input | MIND_TOOL_INPUT | Internal | OpenCode (stdin) | Plugin process memory | Transient | No | N/A (pipe) | Local |
 | Mind tool output | MIND_TOOL_OUTPUT | Confidential | Memory file (.mv2) | OpenCode (stdout) | Transient | No | N/A (pipe) | Local |
-| Session state | SIDECAR_SESSION_STATE | Internal | Plugin process | .opencode/session-id.json | Session lifetime + 24h orphan window | No | N/A (local file) | Local |
-| Dedup hashes | SIDECAR_SESSION_STATE.dedup_hashes | Internal | Plugin process | .opencode/session-id.json | Session lifetime + 24h | No | N/A (local file) | Local |
+| Session metadata | SIDECAR_SESSION_STATE | Internal | CLI process | .opencode/session-id.json | Session lifetime + 24h orphan window | No | N/A (local file) | Local |
+| Dedup hashes | PLUGIN_WRAPPER.dedupCache | Internal | JS wrapper | In-memory (OpenCode process) | Session lifetime (cleared on session.deleted) | No | N/A (in-process) | Local |
 | Memory observations | Observation (from crates/types) | Confidential | Tool executions, user input | .agent-brain/mind.mv2 | Permanent | No | N/A (local file) | Local |
 | Session summaries | SessionSummary (from crates/types) | Confidential | Plugin session cleanup | .agent-brain/mind.mv2 | Permanent | No | N/A (local file) | Local |
 | Tracing diagnostics | stderr output | Internal | Plugin process | stderr (terminal/log) | Transient | No | N/A (pipe) | Local |
@@ -166,7 +174,7 @@ flowchart TD
 
     subgraph Storage
         Mind -->|"Confidential: observations"| MV2[(.agent-brain/mind.mv2)]
-        Sidecar -->|"Internal: hashes only"| SF[(.opencode/session-id.json)]
+        Sidecar -->|"Internal: metadata only"| SF[(.opencode/session-id.json)]
     end
 
     subgraph Output
@@ -188,7 +196,7 @@ flowchart TD
 - [x] **PII has defined retention policy** — Memory observations are permanent; user controls deletion by removing .mv2 file
 - [x] **Logs do not contain Confidential/Restricted data** — Constitution IX enforced: no memory content logged at INFO+; WARN traces contain error context only
 - [x] **Secrets are not hardcoded** — Plugin does not handle secrets (API keys, tokens, passwords)
-- [x] **Data minimization applied** — Dedup hashes (not raw content) in sidecar; observations compressed before storage
+- [x] **Data minimization applied** — Dedup hashes held in-memory only (not persisted); sidecar contains metadata only (observation count, timestamps); observations compressed before storage
 - [x] **Data residency requirements documented** — All data local to user's machine
 
 ---
@@ -314,8 +322,9 @@ flowchart TD
 ```
 
 **Key trust boundaries:**
-1. **stdin deserialization** — Plugin trusts that OpenCode sends well-formed JSON, but serde deserialization rejects malformed input. Unknown fields are accepted (M-7 forward compatibility) but never acted upon.
-2. **Filesystem I/O** — Plugin trusts file integrity via `Mind::with_lock` (cross-process locking) and atomic writes for sidecar files. Corrupted sidecar files are deleted and recreated.
+1. **JS wrapper in-process** — The JS/TS wrapper runs inside OpenCode's process with the same permissions. It trusts OpenCode's hook/event inputs. In-memory dedup state is not persisted and has no filesystem exposure.
+2. **CLI stdin deserialization** — The Rust CLI trusts that the JS wrapper sends well-formed JSON, but serde deserialization rejects malformed input. Unknown fields are accepted (M-7 forward compatibility) but never acted upon.
+3. **Filesystem I/O** — Plugin trusts file integrity via `Mind::with_lock` (cross-process locking) and atomic writes for sidecar files. Corrupted sidecar files are deleted and recreated.
 
 ### Trust Boundary Checklist :green_circle: `@llm-autonomous`
 
@@ -331,8 +340,9 @@ flowchart TD
 | ID | Risk Description | Severity | Mitigation | Status | Owner |
 |----|------------------|----------|------------|--------|-------|
 | R1 | Memory file (.mv2) readable by other local users if permissions are too permissive | :yellow_circle: Medium | Sidecar files created with 0600 permissions; .mv2 permissions inherited from `crates/core` (already 0600) | Mitigated | Implementation |
-| R2 | Fail-open design silently suppresses security-relevant errors (e.g., permission denied on memory file) | :yellow_circle: Medium | All fail-open errors emit WARN-level tracing to stderr; CI tests verify WARN output for all error paths | Mitigated | Implementation |
+| R2 | Fail-open design silently suppresses security-relevant errors (e.g., permission denied on memory file) | :yellow_circle: Medium | All fail-open errors emit WARN-level tracing to stderr (Rust) or `console.warn()` (JS); CI tests verify WARN output for all error paths | Mitigated | Implementation |
 | R3 | Forward compatibility (no deny_unknown_fields) could allow injection of unexpected data into processing | :green_circle: Low | Unknown fields are deserialized but never accessed; handlers only use explicitly typed fields | Mitigated | Implementation |
+| R6 | JS wrapper runs in-process within OpenCode; malicious plugin code has access to OpenCode's process memory | :green_circle: Low | Plugin is installed locally by the user; same trust model as any OpenCode plugin; no elevation of privilege beyond existing user permissions | Mitigated | Design |
 | R4 | Verbose/debug mode could log Confidential memory content | :green_circle: Low | Constitution IX enforced: no memory content at INFO+; code review checklist includes log audit | Mitigated | Code Review |
 | R5 | Concurrent OpenCode + Claude Code sessions could cause file contention | :green_circle: Low | Mind::with_lock provides exponential backoff; fail-open on lock timeout | Mitigated | Implementation |
 
@@ -361,8 +371,8 @@ Based on this review, the implementation MUST satisfy:
 |--------|-------------|--------|---------------------|
 | SEC-2 | Sidecar files (.opencode/session-*.json) MUST be created with 0600 permissions | AC-6, AC-17 | Unit Test |
 | SEC-3 | Memory content (observations, search results, context) MUST NOT be logged at INFO level or above | AC-3, AC-7 | Unit Test + Code Review |
-| SEC-4 | Sidecar files MUST contain only dedup hashes, NOT raw observation content | AC-6 | Unit Test |
-| SEC-5 | The plugin MUST NOT store, log, or transmit API keys, tokens, or secrets found in tool output | AC-5 | Code Review |
+| SEC-4 | Sidecar files MUST contain only session metadata (observation count, timestamps) and NOT raw observation content. The `dedup_hashes` field is retained in `SidecarState` for backward compatibility but SHOULD be empty in new sessions — primary dedup is in-memory in the JS wrapper (R9). | AC-6 | Unit Test |
+| SEC-5 | The plugin MUST NOT store, log, or transmit API keys, tokens, or secrets found in tool output. **Note**: Verification deferred to T048 (POST-MVP code review). Risk accepted: tool output is compressed before storage, reducing but not eliminating secret exposure. Must be completed before merge to main. | AC-5 | Code Review |
 
 ### Input Validation
 
@@ -410,7 +420,7 @@ Based on this review, the implementation MUST satisfy:
 
 - Fail-open design (PRD M-5) ensures the plugin never blocks the developer's workflow, which is the correct security/usability trade-off for a local developer tool
 - Constitution IX (no logging memory content at INFO+) provides a clear, enforceable rule against information disclosure via logs
-- Sidecar files store only dedup hashes (not raw content), minimizing data sensitivity of the session state
+- Sidecar files store only session metadata (observation count, timestamps); dedup hashes are held in-memory by the JS wrapper only, minimizing persistent data sensitivity
 - File locking via `Mind::with_lock` with exponential backoff prevents race conditions and data corruption
 - Forward compatibility (M-7) is implemented safely — unknown fields are accepted but never processed
 - Atomic writes for sidecar files prevent corruption on crash
