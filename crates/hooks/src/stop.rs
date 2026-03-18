@@ -57,7 +57,13 @@ pub fn handle_stop(input: &HookInput) -> Result<HookOutput, HookError> {
     }
 
     // Flush all buffered observations in a single commit.
-    mind.flush()?;
+    // Non-fatal: if flush fails, still persist the session summary.
+    if let Err(e) = mind.flush() {
+        tracing::warn!(
+            error = %e,
+            "failed to flush buffered observations; continuing with session summary"
+        );
+    }
 
     // Store session summary (put + commit directly, not buffered).
     mind.save_session_summary(decisions, modified_files, &summary_text)?;

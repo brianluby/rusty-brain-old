@@ -117,14 +117,15 @@ fn unflushed_session_leaves_file_uncorrupted() {
     drop(mind);
 
     // The critical property: file must remain openable and uncorrupted.
+    // Use open_read_only to avoid auto-recovery masking corruption.
     let config2 = types::MindConfig {
         memory_path: mv2_path,
         ..types::MindConfig::default()
     };
-    let mind2 = Mind::open(config2).unwrap();
+    let mind2 = Mind::open_read_only(config2).unwrap();
     assert!(
         mind2.is_initialized(),
-        "EC-1: file must be openable after un-flushed session (crash safety)"
+        "EC-1: file must be openable (without recovery) after un-flushed session"
     );
 }
 

@@ -105,13 +105,18 @@ impl Mind {
 
 impl Drop for Mind {
     fn drop(&mut self) {
-        if let Ok(buf) = self.buffer.lock() {
-            if !buf.is_empty() {
-                tracing::warn!(
-                    buffered_count = buf.len(),
-                    "Mind dropped with {} unflushed observation(s)",
-                    buf.len()
-                );
+        match self.buffer.lock() {
+            Ok(buf) => {
+                if !buf.is_empty() {
+                    tracing::warn!(
+                        buffered_count = buf.len(),
+                        "Mind dropped with {} unflushed observation(s)",
+                        buf.len()
+                    );
+                }
+            }
+            Err(_) => {
+                tracing::warn!("buffer mutex poisoned during Mind drop");
             }
         }
     }

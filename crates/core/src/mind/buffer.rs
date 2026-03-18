@@ -45,6 +45,11 @@ impl ObservationBuffer {
         self.count
     }
 
+    /// Returns the approximate byte size of buffered content.
+    pub fn byte_size(&self) -> usize {
+        self.byte_size
+    }
+
     /// Resets count and `byte_size` to zero.
     pub fn clear(&mut self) {
         self.count = 0;

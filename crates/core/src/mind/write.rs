@@ -157,9 +157,10 @@ impl Mind {
             // commit()).
             let mut buf = mind.lock_buffer()?;
             let count = buf.len();
+            let bytes = buf.byte_size();
             buf.clear();
 
-            tracing::trace!(count, "flush committed");
+            tracing::trace!(count, bytes, "flush committed");
             mind.invalidate_stats_cache();
 
             Ok(())

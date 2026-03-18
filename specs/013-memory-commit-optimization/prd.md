@@ -109,7 +109,7 @@ As a developer using rusty-brain with Claude Code, I want observation storage to
 1. **Given** a new session with 50 tool uses, **When** the session ends normally (stop hook fires), **Then** all observations are persisted in a single commit and the file size increase is proportional to content volume, not commit count.
 2. **Given** a session where `remember()` is called 10 times, **When** `flush()` is called once, **Then** all 10 observations are searchable and the backend received exactly one `commit()`.
 3. **Given** a session that crashes before the stop hook fires, **When** the next session starts, **Then** uncommitted observations from the crashed session are lost (acceptable trade-off), and the existing file remains uncorrupted.
-4. **Given** a long session where the buffer reaches 500 observations, **When** `remember()` is called with the 501st observation, **Then** an automatic flush commits the buffered 500 before buffering the new one.
+4. **Given** a long session, **When** `remember()` is called and the buffer reaches 500 observations, **Then** an automatic flush commits all buffered observations before continuing.
 
 ---
 
