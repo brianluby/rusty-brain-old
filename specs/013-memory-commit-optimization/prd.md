@@ -250,7 +250,6 @@ erDiagram
     MIND ||--|| DEDUP_CACHE : uses
     MIND ||--o| MV2_FILE : "reads/writes"
     OBSERVATION_BUFFER {
-        Vec observations "Pending observations"
         usize count "Number of buffered observations"
         usize byte_size "Approximate byte size of buffer"
     }
@@ -269,13 +268,14 @@ erDiagram
 ```rust
 // Modified Mind API (core crate)
 impl Mind {
-    /// Buffers an observation in memory. Calls put() on the backend but
-    /// does NOT call commit(). Triggers auto-flush if buffer threshold reached.
-    pub fn remember(&mut self, observation: Observation) -> Result<(), MindError>;
+    /// Buffers an observation. Calls put() on the backend but does NOT call
+    /// commit(). Triggers auto-flush if buffer threshold reached.
+    /// Uses interior mutability (buffer behind Mutex).
+    pub fn remember(&self, ...) -> Result<String, RustyBrainError>;
 
-    /// Commits all buffered observations to the backend in a single commit().
+    /// Commits all buffered observations in a single commit().
     /// No-op if buffer is empty. Acquires cross-process file lock.
-    pub fn flush(&mut self) -> Result<(), MindError>;
+    pub fn flush(&self) -> Result<(), RustyBrainError>;
 }
 
 // Hook-level filtering (hooks crate)
