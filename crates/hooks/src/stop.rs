@@ -42,24 +42,25 @@ pub fn handle_stop(input: &HookInput) -> Result<HookOutput, HookError> {
     // Decisions are empty for MVP (decision extraction deferred)
     let decisions: Vec<String> = Vec::new();
 
-    // Store observations and summary under one lock
-    mind.with_lock(|m| {
-        for file in &modified_files {
-            let summary = format!("Modified file: {file}");
-            if let Err(e) = m.remember(
-                ObservationType::Feature,
-                "session_stop",
-                &summary,
-                None,
-                None,
-            ) {
-                tracing::warn!("Failed to store file observation for '{file}': {e}");
-            }
+    // Store file observations (buffered, no commit per observation).
+    for file in &modified_files {
+        let summary = format!("Modified file: {file}");
+        if let Err(e) = mind.remember(
+            ObservationType::Feature,
+            "session_stop",
+            &summary,
+            None,
+            None,
+        ) {
+            tracing::warn!("Failed to store file observation for '{file}': {e}");
         }
+    }
 
-        m.save_session_summary(decisions, modified_files.clone(), &summary_text)?;
-        Ok(())
-    })?;
+    // Flush all buffered observations in a single commit.
+    mind.flush()?;
+
+    // Store session summary (put + commit directly, not buffered).
+    mind.save_session_summary(decisions, modified_files, &summary_text)?;
 
     Ok(HookOutput {
         system_message: Some(summary_text),

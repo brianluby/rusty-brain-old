@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::fs::OpenOptions;
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use fs2::FileExt;
@@ -127,11 +126,27 @@ impl DedupCache {
         })
     }
 
+    /// Stable FNV-1a 64-bit hash of `tool_name` + `summary`.
+    ///
+    /// Uses FNV-1a rather than `DefaultHasher` because `DefaultHasher` is not
+    /// guaranteed stable across Rust versions or platforms. The dedup cache is
+    /// persisted to disk (`.dedup-cache.json`) and read across process
+    /// invocations within the 60s TTL window, so the hash must be deterministic.
     fn hash_key(tool_name: &str, summary: &str) -> String {
-        let mut hasher = DefaultHasher::new();
-        tool_name.hash(&mut hasher);
-        summary.hash(&mut hasher);
-        hasher.finish().to_string()
+        const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+        const FNV_PRIME: u64 = 0x0000_0100_0000_01B3;
+
+        let mut hash = FNV_OFFSET;
+        for byte in tool_name
+            .as_bytes()
+            .iter()
+            .chain(b"\0")
+            .chain(summary.as_bytes())
+        {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+        hash.to_string()
     }
 
     fn read_cache(&self) -> Result<CacheData, HookError> {

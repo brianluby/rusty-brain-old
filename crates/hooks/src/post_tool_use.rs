@@ -3,6 +3,7 @@ use std::path::Path;
 use crate::bootstrap;
 use crate::dedup::DedupCache;
 use crate::error::HookError;
+use crate::tool_filter;
 use crate::truncate::head_tail_truncate;
 use types::ObservationType;
 use types::hooks::{HookInput, HookOutput};
@@ -42,6 +43,19 @@ pub fn handle_post_tool_use(input: &HookInput) -> Result<HookOutput, HookError> 
     }
 
     let tool_name = input.tool_name.as_deref().unwrap_or("unknown");
+
+    // Filter: skip observation storage for tools not in the allowed set.
+    if !tool_filter::is_tool_allowed(tool_name) {
+        tracing::trace!(
+            tool = tool_name,
+            "tool not in allowed set, skipping observation"
+        );
+        return Ok(HookOutput {
+            continue_execution: Some(true),
+            ..Default::default()
+        });
+    }
+
     let tool_input = input.tool_input.as_ref();
     let tool_response = input.tool_response.as_ref();
 
@@ -68,14 +82,13 @@ pub fn handle_post_tool_use(input: &HookInput) -> Result<HookOutput, HookError> 
 
     let mind = bootstrap::open_mind(input, cwd)?;
 
-    // Store observation under cross-process lock
-    mind.with_lock(|m| {
-        m.remember(obs_type, tool_name, &summary, content.as_deref(), None)?;
-        Ok(())
-    })?;
+    // Store observation (buffered — no commit until flush).
+    mind.remember(obs_type, tool_name, &summary, content.as_deref(), None)?;
 
-    // Record in dedup cache (best-effort)
-    let _ = dedup.record(tool_name, &summary);
+    // Record in dedup cache (best-effort, fail-open).
+    if let Err(e) = dedup.record(tool_name, &summary) {
+        tracing::warn!(error = %e, tool = tool_name, "dedup cache record failed");
+    }
 
     Ok(HookOutput {
         continue_execution: Some(true),

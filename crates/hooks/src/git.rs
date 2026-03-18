@@ -46,6 +46,10 @@ pub fn detect_modified_files(cwd: &Path) -> Vec<String> {
                 if start.elapsed() >= GIT_TIMEOUT {
                     let _ = child.kill();
                     let _ = child.wait();
+                    // child.wait() closes the child's write-end of the pipe,
+                    // which unblocks the reader thread's read_to_string().
+                    // Join it to avoid leaking a detached thread.
+                    let _ = reader_thread.join();
                     return Vec::new();
                 }
                 std::thread::sleep(POLL_INTERVAL);

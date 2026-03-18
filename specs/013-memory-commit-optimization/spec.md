@@ -5,6 +5,13 @@
 **Status**: Draft
 **Input**: User description: "Remove the per-observation commit overhead and reduce low-value observation noise in rusty-brain's memory system."
 
+## Clarifications
+
+### Session 2026-03-17
+
+- Q: Should there be a buffer size limit that triggers an automatic mid-session flush? → A: Yes, auto-flush at a threshold (e.g., 500 observations or 10MB buffer).
+- Q: Should users be able to override the allowed tool set? → A: No, hardcoded default only — no user override mechanism.
+
 ## User Scenarios & Testing *(mandatory)*
 
 ### User Story 1 - Deferred Commit for Smaller Memory Files (Priority: P1)
@@ -69,6 +76,7 @@ The 100MB `MAX_FILE_SIZE` constant in `file_guard.rs` has already been removed o
 - What happens when the dedup cache rejects an observation? The observation is not buffered.
 - What happens with concurrent sessions writing to the same `.mv2`? The cross-process file lock ensures only one session flushes at a time. Buffered observations from concurrent sessions are serialized at flush time.
 - What happens when an unknown/new tool name fires a post-tool-use hook? It is treated as not in the allowed set and skipped by default.
+- What happens when the buffer reaches the auto-flush threshold mid-session? `remember()` triggers an automatic `flush()` before buffering the new observation, producing an additional commit. The session-end flush commits any remaining observations.
 
 ## Requirements *(mandatory)*
 
@@ -86,10 +94,11 @@ The 100MB `MAX_FILE_SIZE` constant in `file_guard.rs` has already been removed o
 - **FR-010**: Existing `.mv2` files MUST remain readable without migration.
 - **FR-011**: The dedup cache behavior MUST remain unchanged — dedup checks happen before buffering.
 - **FR-012**: `flush()` MUST acquire the cross-process file lock before committing.
+- **FR-013**: `Mind::remember()` MUST trigger an automatic `flush()` when the buffer reaches a size threshold (500 observations or 10MB of buffered content), ensuring long sessions do not accumulate unbounded memory pressure.
 
 ### Key Entities
 
-- **Observation Buffer**: In-memory collection of pending observations that have been `put()` to the backend but not yet committed. Cleared after a successful flush.
+- **Observation Buffer**: In-memory collection of pending observations that have been `put()` to the backend but not yet committed. Cleared after a successful flush. Subject to a size threshold (500 observations or 10MB) that triggers automatic mid-session flush to bound memory usage.
 - **Allowed Tool Set**: The set of tool names whose observations are eligible for storage. Defined as a constant in the hooks crate. Tools not in this set are silently skipped.
 
 ## Success Criteria *(mandatory)*

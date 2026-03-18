@@ -3,6 +3,7 @@
 //! Provides the public API for storing, searching, and retrieving observations
 //! from a memvid-backed `.mv2` memory file.
 
+mod buffer;
 mod lifecycle;
 mod locking;
 mod read;
@@ -15,6 +16,7 @@ use std::sync::Mutex;
 use chrono::{DateTime, Utc};
 
 use crate::backend::MemvidBackend;
+use buffer::ObservationBuffer;
 use types::error_codes;
 use types::{MindConfig, MindStats, ObservationType};
 
@@ -58,6 +60,7 @@ pub struct Mind {
     initialized: bool,
     read_only: bool,
     cached_stats: Mutex<Option<MindStats>>,
+    buffer: Mutex<ObservationBuffer>,
 }
 
 // Compile-time assertion: Mind must be Send + Sync.
@@ -97,6 +100,20 @@ impl Mind {
             });
         }
         Ok(())
+    }
+}
+
+impl Drop for Mind {
+    fn drop(&mut self) {
+        if let Ok(buf) = self.buffer.lock() {
+            if !buf.is_empty() {
+                tracing::warn!(
+                    buffered_count = buf.len(),
+                    "Mind dropped with {} unflushed observation(s)",
+                    buf.len()
+                );
+            }
+        }
     }
 }
 
