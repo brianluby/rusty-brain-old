@@ -10,6 +10,7 @@ const MAX_BUFFER_BYTES: usize = 10 * 1024 * 1024;
 ///
 /// Does not own observation data — that lives in the backend after `put()`.
 /// Only tracks count and approximate byte size for threshold decisions.
+#[derive(Default)]
 pub(crate) struct ObservationBuffer {
     count: usize,
     byte_size: usize,
@@ -18,10 +19,7 @@ pub(crate) struct ObservationBuffer {
 impl ObservationBuffer {
     /// Creates an empty buffer.
     pub fn new() -> Self {
-        Self {
-            count: 0,
-            byte_size: 0,
-        }
+        Self::default()
     }
 
     /// Records that an observation of `size` bytes was put to the backend.
