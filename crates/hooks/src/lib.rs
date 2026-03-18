@@ -10,4 +10,5 @@ pub mod post_tool_use;
 pub mod session_start;
 pub mod smart_install;
 pub mod stop;
+pub mod tool_filter;
 pub mod truncate;

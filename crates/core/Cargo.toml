@@ -39,6 +39,10 @@ name = "mind_concurrent"
 path = "tests/integration/mind_concurrent.rs"
 
 [[test]]
+name = "mind_buffering"
+path = "tests/integration/mind_buffering.rs"
+
+[[test]]
 name = "compatibility_smoke"
 path = "tests/compatibility_smoke.rs"
 

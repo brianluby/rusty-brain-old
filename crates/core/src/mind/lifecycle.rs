@@ -9,6 +9,7 @@ use crate::memvid_store::MemvidStore;
 use types::{MindConfig, RustyBrainError, error_codes};
 
 use super::Mind;
+use super::buffer::ObservationBuffer;
 
 impl Mind {
     /// Open or create a memory file based on config.
@@ -69,6 +70,7 @@ impl Mind {
                 initialized: true,
                 read_only: false,
                 cached_stats: Mutex::new(None),
+                buffer: Mutex::new(ObservationBuffer::new()),
             })
         })
     }
@@ -108,6 +110,7 @@ impl Mind {
             initialized: true,
             read_only: true,
             cached_stats: Mutex::new(None),
+            buffer: Mutex::new(ObservationBuffer::new()),
         })
     }
 
@@ -136,6 +139,7 @@ impl Mind {
             initialized: true,
             read_only: false,
             cached_stats: Mutex::new(None),
+            buffer: Mutex::new(ObservationBuffer::new()),
         })
     }
 }

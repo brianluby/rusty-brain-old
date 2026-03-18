@@ -1,3 +1,6 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use super::*;
 use crate::backend::MockBackend;
 
@@ -14,6 +17,40 @@ fn test_mind() -> (tempfile::TempDir, Mind) {
     };
     let mind = Mind::open_with_backend(config, Box::new(MockBackend::new())).unwrap();
     (dir, mind)
+}
+
+use std::sync::atomic::AtomicBool;
+
+/// Create a Mind with `MockBackend` and return a shared commit counter.
+///
+/// The counter can be inspected to verify commit behavior after the
+/// backend has been moved into the Mind.
+fn test_mind_with_counter() -> (tempfile::TempDir, Mind, Arc<AtomicUsize>) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.mv2");
+    let config = MindConfig {
+        memory_path: path,
+        ..MindConfig::default()
+    };
+    let backend = MockBackend::new();
+    let counter = backend.commit_counter();
+    let mind = Mind::open_with_backend(config, Box::new(backend)).unwrap();
+    (dir, mind, counter)
+}
+
+/// Create a Mind with `MockBackend` and return commit counter + fail flag.
+fn test_mind_with_controls() -> (tempfile::TempDir, Mind, Arc<AtomicUsize>, Arc<AtomicBool>) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.mv2");
+    let config = MindConfig {
+        memory_path: path,
+        ..MindConfig::default()
+    };
+    let backend = MockBackend::new();
+    let counter = backend.commit_counter();
+    let fail_flag = backend.fail_on_commit_flag();
+    let mind = Mind::open_with_backend(config, Box::new(backend)).unwrap();
+    (dir, mind, counter, fail_flag)
 }
 
 // =========================================================================
@@ -807,5 +844,256 @@ fn mind_stats_recomputes_after_new_observation() {
     assert_eq!(
         stats2.total_observations, 2,
         "should recompute after new observation"
+    );
+}
+
+// =========================================================================
+// 013: Deferred commit — remember() does NOT call commit()
+// =========================================================================
+
+#[test]
+fn remember_does_not_call_commit() {
+    let (_dir, mind, counter) = test_mind_with_counter();
+    mind.remember(ObservationType::Discovery, "Edit", "test obs", None, None)
+        .unwrap();
+
+    assert_eq!(
+        counter.load(Ordering::Relaxed),
+        0,
+        "remember() should not call commit()"
+    );
+}
+
+#[test]
+fn remember_multiple_times_no_commit() {
+    let (_dir, mind, counter) = test_mind_with_counter();
+    for i in 0..10 {
+        mind.remember(
+            ObservationType::Discovery,
+            "Edit",
+            &format!("obs {i}"),
+            None,
+            None,
+        )
+        .unwrap();
+    }
+
+    assert_eq!(
+        counter.load(Ordering::Relaxed),
+        0,
+        "10 remember() calls should produce 0 commits"
+    );
+}
+
+// =========================================================================
+// 013: flush() commits all buffered in a single commit()
+// =========================================================================
+
+#[test]
+fn flush_commits_once_for_multiple_observations() {
+    let (_dir, mind, counter) = test_mind_with_counter();
+    for i in 0..10 {
+        mind.remember(
+            ObservationType::Feature,
+            "Edit",
+            &format!("obs {i}"),
+            None,
+            None,
+        )
+        .unwrap();
+    }
+
+    assert_eq!(counter.load(Ordering::Relaxed), 0, "pre-flush: 0 commits");
+
+    mind.flush().unwrap();
+
+    assert_eq!(
+        counter.load(Ordering::Relaxed),
+        1,
+        "flush() should call commit() exactly once"
+    );
+}
+
+#[test]
+fn flush_clears_buffer() {
+    let (_dir, mind, counter) = test_mind_with_counter();
+    mind.remember(ObservationType::Feature, "Edit", "obs", None, None)
+        .unwrap();
+    mind.flush().unwrap();
+
+    assert_eq!(counter.load(Ordering::Relaxed), 1);
+
+    // Second flush should be a no-op (buffer is empty).
+    mind.flush().unwrap();
+    assert_eq!(
+        counter.load(Ordering::Relaxed),
+        1,
+        "second flush should be no-op after buffer was cleared"
+    );
+}
+
+// =========================================================================
+// 013: flush() no-op when buffer is empty
+// =========================================================================
+
+#[test]
+fn flush_noop_when_empty() {
+    let (_dir, mind, counter) = test_mind_with_counter();
+    mind.flush().unwrap();
+
+    assert_eq!(
+        counter.load(Ordering::Relaxed),
+        0,
+        "flush() on empty buffer should not call commit()"
+    );
+}
+
+// =========================================================================
+// 013: save_session_summary() commits directly (bypasses buffer)
+// =========================================================================
+
+#[test]
+fn save_session_summary_commits_directly() {
+    let (_dir, mind, counter) = test_mind_with_counter();
+    mind.save_session_summary(vec![], vec![], "Test session")
+        .unwrap();
+
+    assert_eq!(
+        counter.load(Ordering::Relaxed),
+        1,
+        "save_session_summary() should call commit() once directly"
+    );
+}
+
+#[test]
+fn save_session_summary_does_not_affect_buffer() {
+    let (_dir, mind, counter) = test_mind_with_counter();
+
+    // Buffer some observations.
+    mind.remember(ObservationType::Feature, "Edit", "obs1", None, None)
+        .unwrap();
+    mind.remember(ObservationType::Feature, "Write", "obs2", None, None)
+        .unwrap();
+    assert_eq!(counter.load(Ordering::Relaxed), 0, "no commits yet");
+
+    // save_session_summary should commit directly (1 commit).
+    mind.save_session_summary(vec![], vec![], "Test session")
+        .unwrap();
+    assert_eq!(
+        counter.load(Ordering::Relaxed),
+        1,
+        "only save_session_summary commit"
+    );
+
+    // Flush should still commit the buffered observations (1 more commit).
+    mind.flush().unwrap();
+    assert_eq!(
+        counter.load(Ordering::Relaxed),
+        2,
+        "flush + save_session_summary = 2 commits total"
+    );
+}
+
+// =========================================================================
+// 013: Auto-flush threshold
+// =========================================================================
+
+#[test]
+fn auto_flush_triggers_at_count_threshold() {
+    let (_dir, mind, counter) = test_mind_with_counter();
+
+    // Buffer 499 observations — no auto-flush.
+    for i in 0..499 {
+        mind.remember(
+            ObservationType::Feature,
+            "Edit",
+            &format!("obs {i}"),
+            None,
+            None,
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        counter.load(Ordering::Relaxed),
+        0,
+        "499 observations: no auto-flush"
+    );
+
+    // 500th observation triggers auto-flush.
+    mind.remember(ObservationType::Feature, "Edit", "obs 499", None, None)
+        .unwrap();
+    assert_eq!(
+        counter.load(Ordering::Relaxed),
+        1,
+        "500th observation should trigger auto-flush"
+    );
+}
+
+// =========================================================================
+// 013: flush() failure preserves buffer (SEC-5)
+// =========================================================================
+
+#[test]
+fn flush_failure_preserves_buffer_for_retry() {
+    let (_dir, mind, counter, fail_flag) = test_mind_with_controls();
+
+    // Buffer some observations.
+    mind.remember(ObservationType::Feature, "Edit", "obs1", None, None)
+        .unwrap();
+    mind.remember(ObservationType::Feature, "Write", "obs2", None, None)
+        .unwrap();
+    assert_eq!(counter.load(Ordering::Relaxed), 0);
+
+    // Enable commit failure.
+    fail_flag.store(true, Ordering::Relaxed);
+
+    // flush() should fail.
+    let result = mind.flush();
+    assert!(result.is_err(), "flush should fail when commit fails");
+    assert_eq!(
+        counter.load(Ordering::Relaxed),
+        0,
+        "commit count should remain 0 after failed flush"
+    );
+
+    // Disable commit failure — retry should succeed.
+    fail_flag.store(false, Ordering::Relaxed);
+    mind.flush().unwrap();
+    assert_eq!(
+        counter.load(Ordering::Relaxed),
+        1,
+        "retry flush should succeed and commit once"
+    );
+
+    // Buffer should be empty after successful retry.
+    mind.flush().unwrap();
+    assert_eq!(
+        counter.load(Ordering::Relaxed),
+        1,
+        "flush after successful retry should be no-op"
+    );
+}
+
+// =========================================================================
+// 013: Observations searchable after flush
+// =========================================================================
+
+#[test]
+fn observations_searchable_after_flush() {
+    let (_dir, mind, _counter) = test_mind_with_counter();
+    mind.remember(
+        ObservationType::Feature,
+        "Edit",
+        "unique caching pattern for search",
+        None,
+        None,
+    )
+    .unwrap();
+    mind.flush().unwrap();
+
+    let results = mind.search("unique caching pattern", None).unwrap();
+    assert!(
+        !results.is_empty(),
+        "observations should be searchable after flush"
     );
 }

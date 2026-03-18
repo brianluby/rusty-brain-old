@@ -93,6 +93,8 @@ The constitution (`.specify/memory/constitution.md` v2.0.0) governs all implemen
 - `.mv2` files on local filesystem, `.dedup-cache.json`, `.install-version` (012-default-memory-path)
 - Rust stable, edition 2024, MSRV 1.85.0 (Rust crate) + TypeScript (JS wrapper plugin) + Workspace crates (`core`, `platforms`, `compression`, `types`), `serde`, `serde_json`, `tracing`, `chrono`, `tempfile`, `clap 4`. JS wrapper: `@opencode-ai/plugin` (TypeScript types). (008-opencode-plugin)
 - `.agent-brain/mind.mv2` (via `crates/core` Mind API), `<project-root>/.opencode/session-<id>.json` (sidecar, metadata only) (008-opencode-plugin)
+- Rust stable, edition 2024, MSRV 1.85.0 + memvid-core (pinned git rev `fbddef4`), fs2 (file locking), clap 4, serde/serde_json, tracing (013-memory-commit-optimization)
+- `.mv2` files via memvid-core on local filesystem (013-memory-commit-optimization)
 
 All crates already present in workspace `Cargo.toml`. Diagnostics are in-memory only; memory path resolution produces paths but does not perform I/O.
 

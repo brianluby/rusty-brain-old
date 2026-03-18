@@ -96,6 +96,8 @@ pub(crate) trait MemvidBackend: Send + Sync {
 #[cfg(test)]
 pub(crate) struct MockBackend {
     frames: std::sync::Mutex<Vec<MockFrame>>,
+    commit_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    fail_on_commit: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg(test)]
@@ -113,7 +115,22 @@ impl MockBackend {
     pub fn new() -> Self {
         Self {
             frames: std::sync::Mutex::new(Vec::new()),
+            commit_count: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            fail_on_commit: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    /// Returns a shared handle to the commit counter.
+    /// Clone this before passing the backend to `Mind::open_with_backend`
+    /// to inspect commit counts from tests.
+    pub fn commit_counter(&self) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        self.commit_count.clone()
+    }
+
+    /// Returns a shared handle to the fail-on-commit flag.
+    /// Set to `true` to make all future `commit()` calls fail.
+    pub fn fail_on_commit_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.fail_on_commit.clone()
     }
 }
 
@@ -148,6 +165,18 @@ impl MemvidBackend for MockBackend {
     }
 
     fn commit(&self) -> Result<(), RustyBrainError> {
+        if self
+            .fail_on_commit
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(RustyBrainError::Storage {
+                code: types::error_codes::E_STORAGE_BACKEND,
+                message: "mock commit failure".to_string(),
+                source: None,
+            });
+        }
+        self.commit_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
